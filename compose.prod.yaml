@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tk_studio
+      POSTGRES_USER: tk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - tk_prod_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tk", "-d", "tk_studio"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      TK_SERVE_STATIC: "true"
+      TK_EMBEDDED_WORKER: "false"
+      TK_HOST: 0.0.0.0
+      TK_PORT: "43128"
+      TK_PUBLIC_ORIGIN: ${TK_PUBLIC_ORIGIN:?Set TK_PUBLIC_ORIGIN}
+      AUTH_MODE: oidc
+      DATABASE_URL: postgres://tk:${POSTGRES_PASSWORD}@postgres:5432/tk_studio
+      OIDC_ISSUER: ${OIDC_ISSUER:?Set OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?Set OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?Set OIDC_CLIENT_SECRET}
+      TK_MASTER_KEY: ${TK_MASTER_KEY:?Set TK_MASTER_KEY}
+      TK_WEBHOOK_SECRET: ${TK_WEBHOOK_SECRET:-}
+      TK_ENABLE_LIVE_PUBLISH: ${TK_ENABLE_LIVE_PUBLISH:-false}
+      TK_ENABLE_LIVE_SHIP: ${TK_ENABLE_LIVE_SHIP:-false}
+    ports:
+      - "127.0.0.1:43128:43128"
+
+  worker:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["./node_modules/.bin/tsx", "apps/worker/main.ts"]
+    environment:
+      NODE_ENV: production
+      AUTH_MODE: oidc
+      DATABASE_URL: postgres://tk:${POSTGRES_PASSWORD}@postgres:5432/tk_studio
+      TK_MASTER_KEY: ${TK_MASTER_KEY:?Set TK_MASTER_KEY}
+      TK_ENABLE_LIVE_PUBLISH: ${TK_ENABLE_LIVE_PUBLISH:-false}
+      TK_ENABLE_LIVE_SHIP: ${TK_ENABLE_LIVE_SHIP:-false}
+
+volumes:
+  tk_prod_data:

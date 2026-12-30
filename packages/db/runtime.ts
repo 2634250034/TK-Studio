@@ -345,6 +345,13 @@ export function createRuntime(
         );
         return rows.map(mapJob);
       }),
+    countsByState: () =>
+      tx(async (q): Promise<Record<string, number>> => {
+        const rows = await q(
+          "SELECT state, count(*)::integer AS cnt FROM jobs GROUP BY state",
+        );
+        return Object.fromEntries(rows.map((r) => [String(r.state), Number(r.cnt)]));
+      }),
   };
 
   const outbox = {

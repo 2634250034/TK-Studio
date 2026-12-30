@@ -36,11 +36,20 @@ import { env } from "node:process";
 import { createStudioRuntime, loadStudioEnv } from "./bootstrap.ts";
 import { verifyWebhookSignature } from "./webhooks.ts";
 import { runWorkerCycle } from "../worker/main.ts";
+import { formatPrometheusMetrics, logEvent } from "./observability.ts";
+import { readFile } from "node:fs/promises";
+import { extname, join, resolve } from "node:path";
 loadStudioEnv();
 const mode = z.enum(["demo", "oidc"]).parse(env.AUTH_MODE ?? "demo");
-if (env.NODE_ENV === "production") throw Error("Development entry only");
-const base = "http://127.0.0.1:43127";
+const serveStatic = env.TK_SERVE_STATIC === "true";
+if (env.NODE_ENV === "production" && (!serveStatic || mode !== "oidc"))
+  throw Error("Production requires TK_SERVE_STATIC=true and AUTH_MODE=oidc");
+const base = env.TK_PUBLIC_ORIGIN || "http://127.0.0.1:43127";
+const allowedHost = new URL(base).host;
 const callback = base + "/api/callback";
+const startedAt = Date.now();
+let requestsTotal = 0;
+let errorsTotal = 0;
 const provider =
   mode === "oidc"
     ? await oidc.discovery(
@@ -130,6 +139,21 @@ class Api {
       embeddedWorker: env.TK_EMBEDDED_WORKER !== "false",
       migrations: migrations.map((m) => m.name),
     };
+  }
+  @Get("metrics") async metrics(@Res() res: any) {
+    const [migrations, jobsByState] = await Promise.all([
+      db.appliedMigrations(),
+      db.jobs.countsByState(),
+    ]);
+    const body = formatPrometheusMetrics({
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      requestsTotal,
+      errorsTotal,
+      migrationsApplied: migrations.length,
+      jobsByState,
+    });
+    res.header("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    return res.send(body);
   }
   @Post("webhooks/tiktok") async tiktokWebhook(@Req() req: any, @Body() body: unknown) {
     const secret = env.TK_WEBHOOK_SECRET;
@@ -735,30 +759,74 @@ class Api {
 class App {}
 const adapter = new FastifyAdapter({ bodyLimit: 4200000 });
 adapter.getInstance().addHook("onRequest", async (req, res) => {
+  requestsTotal++;
   res.header("Cache-Control", "no-store");
-  if (req.url === "/api/webhooks/tiktok") return;
   if (
-    req.headers.host !== "127.0.0.1:43127" ||
+    req.url === "/api/webhooks/tiktok" ||
+    req.url === "/api/health" ||
+    req.url === "/api/metrics"
+  )
+    return;
+  if (
+    req.headers.host !== allowedHost ||
     (req.method === "POST" && req.headers.origin !== base)
   )
     return res.code(403).send();
 });
-const api = await NestFactory.create(App, adapter, { logger: ["error"] });
-await api.listen(43128, "127.0.0.1");
-const web = await createServer({
-  root: "apps/web",
-  server: {
-    host: "127.0.0.1",
-    port: 43127,
-    strictPort: true,
-    proxy: {
-      "/api": { target: "http://127.0.0.1:43128", changeOrigin: false },
-    },
-    fs: { allow: [process.cwd()] },
-  },
+adapter.getInstance().addHook("onResponse", async (_req, res) => {
+  if (res.statusCode >= 400) errorsTotal++;
 });
-await web.listen();
-web.printUrls();
+if (serveStatic) {
+  const distDir = resolve("apps/web/dist");
+  const mime: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".csv": "text/csv; charset=utf-8",
+    ".json": "application/json",
+  };
+  adapter.getInstance().setNotFoundHandler(async (req, res) => {
+    if (req.url.startsWith("/api/")) return res.code(404).send({ error: "NOT_FOUND" });
+    const reqPath = req.url.split("?")[0].replace(/^\/+/, "");
+    const candidate = resolve(join(distDir, reqPath || "index.html"));
+    const safePath = candidate.startsWith(distDir) ? candidate : join(distDir, "index.html");
+    try {
+      const content = await readFile(safePath);
+      res.header("Content-Type", mime[extname(safePath)] || "application/octet-stream");
+      return res.send(content);
+    } catch {
+      const indexHtml = await readFile(join(distDir, "index.html"));
+      res.header("Content-Type", "text/html; charset=utf-8");
+      return res.send(indexHtml);
+    }
+  });
+}
+const api = await NestFactory.create(App, adapter, { logger: ["error"] });
+const listenHost = env.TK_HOST || "127.0.0.1";
+const listenPort = Number(env.TK_PORT) || 43128;
+await api.listen(listenPort, listenHost);
+const web = serveStatic
+  ? null
+  : await createServer({
+      root: "apps/web",
+      server: {
+        host: "127.0.0.1",
+        port: 43127,
+        strictPort: true,
+        proxy: {
+          "/api": { target: "http://127.0.0.1:43128", changeOrigin: false },
+        },
+        fs: { allow: [process.cwd()] },
+      },
+    });
+if (web) {
+  await web.listen();
+  web.printUrls();
+} else {
+  logEvent("info", "api.started", { host: listenHost, port: listenPort, mode, serveStatic });
+}
 const embeddedWorker = env.TK_EMBEDDED_WORKER !== "false";
 const timer = embeddedWorker
   ? setInterval(
@@ -779,7 +847,7 @@ const timer = embeddedWorker
   : null;
 async function shutdown() {
   if (timer) clearInterval(timer);
-  await web.close();
+  if (web) await web.close();
   await api.close();
   await db.close();
   process.exit();
