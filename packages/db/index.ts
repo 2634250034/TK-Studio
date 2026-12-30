@@ -1,7 +1,16 @@
 import { PGlite } from "@electric-sql/pglite";
 import pg from "postgres";
-import { readFile } from "node:fs/promises";
 import { day, type Order } from "../domain/index.ts";
+import { runMigrations, type AppliedMigration } from "./migrate.ts";
+import { createRuntime } from "./runtime.ts";
+export type {
+  AlertRecord,
+  AlertSeverity,
+  JobRecord,
+  JobState,
+  SessionRecord,
+} from "./runtime.ts";
+export type { AppliedMigration } from "./migrate.ts";
 export type Query = (sql: string, values?: string[]) => Promise<any[]>;
 export type Actor = { issuer: string; subject: string };
 export const demo = { issuer: "local", subject: "demo" };
@@ -49,12 +58,11 @@ export async function database(
     remote
       ? Array.from(await remote.unsafe(sql, v))
       : (await local!.query(sql, v)).rows;
-  const schema = await readFile(
-    new URL("./schema.sql", import.meta.url),
-    "utf8",
-  );
-  if (remote) await remote.unsafe(schema).simple();
-  else await local!.exec(schema);
+  const exec = async (sql: string) => {
+    if (remote) await remote.unsafe(sql).simple();
+    else await local!.exec(sql);
+  };
+  await runMigrations(exec, query);
   let queue = Promise.resolve();
   function tx<T>(fn: (q: Query) => Promise<T>) {
     const work = queue.then(async () => {
@@ -155,7 +163,21 @@ export async function database(
       );
     });
   }
+  const runtime = createRuntime(tx, scoped);
   return {
+    ...runtime,
+    appliedMigrations: () =>
+      tx(async (q): Promise<AppliedMigration[]> =>
+        (
+          await q(
+            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version",
+          )
+        ).map((r) => ({
+          version: String(r.version),
+          name: String(r.name),
+          applied_at: new Date(r.applied_at).toISOString(),
+        })),
+      ),
     scoped,
     pendingJourneys: (namespace: string, now: number) =>
       tx((q) =>

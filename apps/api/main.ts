@@ -23,13 +23,14 @@ import { z } from "zod";
 import { parse } from "csv-parse/sync";
 import { randomUUID } from "node:crypto";
 import * as oidc from "openid-client";
-import { database, demo, type Actor } from "../../packages/db/index.ts";
+import { demo, type Actor } from "../../packages/db/index.ts";
 import { line } from "../../packages/domain/index.ts";
-import { mkdir } from "node:fs/promises";
 import { createServer } from "vite";
-import { loadEnvFile, env } from "node:process";
-import { existsSync } from "node:fs";
-if (existsSync(".env")) loadEnvFile(".env");
+import { env } from "node:process";
+import { createStudioRuntime, loadStudioEnv } from "./bootstrap.ts";
+import { verifyWebhookSignature } from "./webhooks.ts";
+import { runWorkerCycle } from "../worker/main.ts";
+loadStudioEnv();
 const mode = z.enum(["demo", "oidc"]).parse(env.AUTH_MODE ?? "demo");
 if (env.NODE_ENV === "production") throw Error("Development entry only");
 const base = "http://127.0.0.1:43127";
@@ -43,37 +44,12 @@ const provider =
       )
     : null;
 if (provider && !env.DATABASE_URL) throw Error("Set DATABASE_URL for OIDC");
-await mkdir(".local", { recursive: true });
-const db = await database({
-  url: env.DATABASE_URL,
-  dir: ".local/data",
+const { db, studio } = await createStudioRuntime({
+  live: !!provider,
   seed: !provider,
 });
-const studio = workbench(
-  db,
-  !!provider,
-  provider && env.TK_MASTER_KEY
-    ? Buffer.from(env.TK_MASTER_KEY, "base64")
-    : undefined,
-  env.TK_ENABLE_LIVE_PUBLISH === "true",
-  env.TK_ENABLE_LIVE_SHIP === "true",
-  {
-    fbtWrite: env.TK_ENABLE_FBT_INBOUND === "true",
-    gateway: env.TK_4PX_GATEWAY,
-    autoSettlement:env.TK_AUTO_SETTLEMENT==="true",
-    usWrite: env.TK_ENABLE_US_WAREHOUSE === "true",
-    direct: env.TK_ENABLE_DIRECT === "true",
-    routes: z
-      .record(z.string(), z.string())
-      .parse(JSON.parse(env.TK_DIRECT_ROUTES || "{}")),
-    dhl: env.TK_DHL_ACCOUNTS,
-    buy: env.TK_ENABLE_PURCHASE === "true",
-    label: env.TK_ENABLE_LABEL === "true",
-    warehouse: env.TK_1688_WAREHOUSE,
-  },
-);
-function scope(req: any, p: any) {
-  return { actor: actor(req), session: key(req), org: p.org, shop: p.shop };
+async function scope(req: any, p: any) {
+  return { actor: await actor(req), session: key(req), org: p.org, shop: p.shop };
 }
 async function handle<T>(promise: Promise<T>) {
   try {
@@ -111,13 +87,8 @@ async function handle<T>(promise: Promise<T>) {
     throw new HttpException("PROVIDER", 502);
   }
 }
-const sessions = new Map<
-  string,
-  { actor?: Actor; expiry: number; verifier?: string; state?: string }
->();
 setInterval(() => {
-  for (const [key, value] of sessions)
-    if (value.expiry <= Date.now()) sessions.delete(key);
+  db.sessions.prune().catch(() => {});
 }, 60000).unref();
 function key(req: any) {
   return req.headers.cookie?.match(/(?:^|; *)tk_sid=([a-f0-9-]+)/)?.[1] ?? "";
@@ -130,9 +101,9 @@ function issue(res: any) {
   );
   return id;
 }
-function actor(req: any) {
+async function actor(req: any): Promise<Actor> {
   if (!provider) return demo;
-  const s = sessions.get(key(req));
+  const s = await db.sessions.get(key(req));
   if (!s?.actor || s.expiry < Date.now()) throw new HttpException("LOGIN", 401);
   return s.actor;
 }
@@ -145,11 +116,67 @@ function checked<T>(task: Promise<T>) {
 }
 @Controller("api")
 class Api {
+  @Get("health") async health() {
+    const migrations = await db.appliedMigrations();
+    return {
+      ok: true,
+      mode,
+      embeddedWorker: env.TK_EMBEDDED_WORKER !== "false",
+      migrations: migrations.map((m) => m.name),
+    };
+  }
+  @Post("webhooks/tiktok") async tiktokWebhook(@Req() req: any, @Body() body: unknown) {
+    const secret = env.TK_WEBHOOK_SECRET;
+    const sig = req.headers["x-tts-signature"] ?? req.headers["x-tk-signature"];
+    const raw =
+      typeof req.rawBody === "string" ? req.rawBody : JSON.stringify(body ?? {});
+    if (!verifyWebhookSignature(raw, typeof sig === "string" ? sig : undefined, secret)) {
+      throw new HttpException("INVALID_SIGNATURE", 401);
+    }
+    const parsed = z
+      .object({
+        event_id: z.string().min(1).max(128).optional(),
+        tts_notification_id: z.string().min(1).max(128).optional(),
+        type: z.union([z.string(), z.number()]).optional(),
+        shop_id: z.string().max(128).optional(),
+        org: z.string().max(64).optional(),
+        shop: z.string().max(64).optional(),
+      })
+      .passthrough()
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    const eventKey =
+      parsed.data.event_id ??
+      parsed.data.tts_notification_id ??
+      randomUUID();
+    const rec = await db.inbox.receive({
+      provider: "tiktok",
+      eventKey,
+      org: parsed.data.org,
+      shop: parsed.data.shop ?? parsed.data.shop_id,
+      payload: parsed.data as Record<string, unknown>,
+    });
+    if (!rec.duplicate) {
+      await db.jobs.enqueue({
+        org: parsed.data.org ?? "unknown",
+        shop: parsed.data.shop ?? parsed.data.shop_id ?? "unknown",
+        kind: "webhook.tiktok",
+        dedupeKey: eventKey,
+        payload: { inboxId: rec.id, eventKey, type: parsed.data.type ?? null },
+      });
+    }
+    return { ok: true, duplicate: rec.duplicate };
+  }
   @Get("login") async login(@Res() res: any) {
     if (!provider) return res.redirect("/");
     const verifier = oidc.randomPKCECodeVerifier(),
       state = oidc.randomState();
-    sessions.set(issue(res), { verifier, state, expiry: Date.now() + 300000 });
+    await db.sessions.create({
+      id: issue(res),
+      verifier,
+      state,
+      expiry: Date.now() + 300000,
+    });
     return res.redirect(
       oidc.buildAuthorizationUrl(provider, {
         response_type: "code",
@@ -162,8 +189,7 @@ class Api {
     );
   }
   @Get("callback") async callback(@Req() req: any, @Res() res: any) {
-    const s = sessions.get(key(req));
-    sessions.delete(key(req));
+    const s = await db.sessions.consumeAuth(key(req));
     if (!provider || !s?.verifier || !s.state || s.expiry < Date.now())
       throw new HttpException("INVALID", 400);
     const tokens = await oidc.authorizationCodeGrant(
@@ -176,20 +202,57 @@ class Api {
       },
     );
     const claims = tokens.claims()!;
-    sessions.set(issue(res), {
+    await db.sessions.create({
+      id: issue(res),
       actor: { issuer: claims.iss, subject: claims.sub },
       expiry: Math.min(Date.now() + 3600000, claims.exp * 1000),
     });
     return res.redirect("/");
   }
-  @Post("logout") logout(@Req() req: any) {
-    sessions.delete(key(req));
+  @Post("logout") async logout(@Req() req: any) {
+    await db.sessions.revoke(key(req));
     return { ok: true };
   }
   @Get("shops") async shops(@Req() req: any) {
-    return { mode, shops: await db.list(actor(req)) };
+    return { mode, shops: await db.list(await actor(req)) };
   }
-  @Post(":org/:shop/sourcing") sourcing(
+  @Get(":org/:shop/alerts") async alerts(@Req() req: any, @Param() p: any) {
+    return checked(
+      db.alerts.list(await actor(req), p.org, p.shop, req.query?.all === "true"),
+    );
+  }
+  @Post(":org/:shop/alerts") async raiseAlert(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({
+        severity: z.enum(["info", "warn", "critical"]),
+        category: z.string().min(1).max(64),
+        title: z.string().min(1).max(160),
+        reason: z.string().min(1).max(500),
+        targetRef: z.string().max(128).optional(),
+      })
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    return checked(db.alerts.raise(await actor(req), p.org, p.shop, parsed.data));
+  }
+  @Post(":org/:shop/alerts/:id/resolve") async resolveAlert(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    const ok = await checked(
+      db.alerts.resolve(await actor(req), p.org, p.shop, p.id),
+    );
+    return { ok };
+  }
+  @Get(":org/:shop/jobs") async listJobs(@Req() req: any, @Param() p: any) {
+    const user = await actor(req);
+    await checked(db.scoped(user, p.org, p.shop, async () => true));
+    return db.jobs.list(p.org, p.shop, 50);
+  }
+  @Post(":org/:shop/sourcing") async sourcing(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
@@ -198,34 +261,34 @@ class Api {
       .object({ keyword: z.string().trim().min(1).max(80) })
       .safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.sourcing(scope(req, p), x.data.keyword));
+    return handle(studio.sourcing(await scope(req, p), x.data.keyword));
   }
-  @Get(":org/:shop/warehouse") warehouse(@Req() req: any, @Param() p: any) {
-    return handle(studio.warehouse(scope(req, p)));
+  @Get(":org/:shop/warehouse") async warehouse(@Req() req: any, @Param() p: any) {
+    return handle(studio.warehouse(await scope(req, p)));
   }
-  @Post(":org/:shop/warehouse") storehouse(
+  @Post(":org/:shop/warehouse") async storehouse(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const x = warehouseAction.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.storehouse(scope(req, p), x.data));
+    return handle(studio.storehouse(await scope(req, p), x.data));
   }
-  @Get(":org/:shop/logistics") logistics(@Req() req: any, @Param() p: any) {
-    return handle(studio.logistics(scope(req, p)));
+  @Get(":org/:shop/logistics") async logistics(@Req() req: any, @Param() p: any) {
+    return handle(studio.logistics(await scope(req, p)));
   }
-  @Post(":org/:shop/logistics") transport(
+  @Post(":org/:shop/logistics") async transport(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const x = dispatchAction.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.transport(scope(req, p), x.data));
+    return handle(studio.transport(await scope(req, p), x.data));
   }
-  @Get(":org/:shop/operations") operations(@Req() req: any, @Param() p: any) {
-    return handle(studio.operations(scope(req, p)));
+  @Get(":org/:shop/operations") async operations(@Req() req: any, @Param() p: any) {
+    return handle(studio.operations(await scope(req, p)));
   }
   @Post(":org/:shop/operations") async operate(
     @Req() req: any,
@@ -234,65 +297,65 @@ class Api {
   ) {
     const x = operation.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    await handle(studio.operate(scope(req, p), x.data));
+    await handle(studio.operate(await scope(req, p), x.data));
     return { ok: true };
   }
-  @Get(":org/:shop/fulfillment") fulfillmentView(
+  @Get(":org/:shop/fulfillment") async fulfillmentView(
     @Req() req: any,
     @Param() p: any,
   ) {
-    return handle(studio.board(scope(req, p)));
+    return handle(studio.board(await scope(req, p)));
   }
-  @Post(":org/:shop/fulfillment") freight(
+  @Post(":org/:shop/fulfillment") async freight(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const x = freight.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.fulfill(scope(req, p), x.data));
+    return handle(studio.fulfill(await scope(req, p), x.data));
   }
-  @Post(":org/:shop/photo") picture(
+  @Post(":org/:shop/photo") async picture(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const x = photo.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.picture(scope(req, p), x.data));
+    return handle(studio.picture(await scope(req, p), x.data));
   }
-  @Get(":org/:shop/catalog") catalog(@Req() req: any, @Param() p: any) {
-    return handle(studio.catalog(scope(req, p)));
+  @Get(":org/:shop/catalog") async catalog(@Req() req: any, @Param() p: any) {
+    return handle(studio.catalog(await scope(req, p)));
   }
-  @Post(":org/:shop/catalog") listing(
+  @Post(":org/:shop/catalog") async listing(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const x = command.safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
-    return handle(studio.listing(scope(req, p), x.data));
+    return handle(studio.listing(await scope(req, p), x.data));
   }
-  @Get(":org/:shop/summary") summary(@Req() req: any, @Param() p: any) {
-    return handle(studio.summary(scope(req, p)));
+  @Get(":org/:shop/summary") async summary(@Req() req: any, @Param() p: any) {
+    return handle(studio.summary(await scope(req, p)));
   }
-  @Get(":org/:shop/candidates") candidates(@Req() req: any, @Param() p: any) {
-    return handle(studio.rows(scope(req, p)));
+  @Get(":org/:shop/candidates") async candidates(@Req() req: any, @Param() p: any) {
+    return handle(studio.rows(await scope(req, p)));
   }
-  @Post(":org/:shop/action") execute(
+  @Post(":org/:shop/action") async execute(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
     const parsed = action.safeParse(body);
     if (!parsed.success) throw new HttpException("INVALID", 400);
-    return handle(studio.perform(scope(req, p), parsed.data));
+    return handle(studio.perform(await scope(req, p), parsed.data));
   }
   @Get("tiktok/callback") async seller(@Req() req: any, @Res() res: any) {
     res.header("Referrer-Policy", "no-referrer");
     try {
       const s = await studio.callback(
-        actor(req),
+        await actor(req),
         key(req),
         req.query.state,
         req.query.code,
@@ -304,15 +367,15 @@ class Api {
       return res.redirect("/?linked=failed");
     }
   }
-  @Get(":org/:shop/orders") orders(@Req() req: any, @Param() p: any) {
-    return checked(db.read(actor(req), p.org, p.shop));
+  @Get(":org/:shop/orders") async orders(@Req() req: any, @Param() p: any) {
+    return checked(db.read(await actor(req), p.org, p.shop));
   }
-  @Post(":org/:shop/import") upload(
+  @Post(":org/:shop/import") async upload(
     @Req() req: any,
     @Param() p: any,
     @Body() body: unknown,
   ) {
-    const user = actor(req);
+    const user = await actor(req);
     const b = z
       .object({ csv: z.string().max(500000), preview: z.boolean() })
       .safeParse(body);
@@ -368,6 +431,7 @@ class App {}
 const adapter = new FastifyAdapter({ bodyLimit: 4200000 });
 adapter.getInstance().addHook("onRequest", async (req, res) => {
   res.header("Cache-Control", "no-store");
+  if (req.url === "/api/webhooks/tiktok") return;
   if (
     req.headers.host !== "127.0.0.1:43127" ||
     (req.method === "POST" && req.headers.origin !== base)
@@ -390,13 +454,26 @@ const web = await createServer({
 });
 await web.listen();
 web.printUrls();
-const timer = setInterval(
-  () =>
-    studio.tick().catch(() => console.warn("Listing scheduler unavailable")),
-  5000,
-);
+const embeddedWorker = env.TK_EMBEDDED_WORKER !== "false";
+const timer = embeddedWorker
+  ? setInterval(
+      () =>
+        runWorkerCycle(db, {
+          workerId: "embedded-api",
+          handlers: {
+            "webhook.tiktok": async (job) => {
+              const inboxId = String(job.payload.inboxId ?? "");
+              await studio.tick();
+              if (inboxId) await db.inbox.markProcessed(inboxId, "PROCESSED");
+            },
+          },
+          onTick: () => studio.tick(),
+        }).catch(() => console.warn("Listing scheduler unavailable")),
+      5000,
+    )
+  : null;
 async function shutdown() {
-  clearInterval(timer);
+  if (timer) clearInterval(timer);
   await web.close();
   await api.close();
   await db.close();
