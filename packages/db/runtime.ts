@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Actor, Query } from "./index.ts";
+import { day, totals, type Order } from "../domain/index.ts";
+import type {
+  AdSpendInput,
+  AdSpendRow,
+  RuleInput,
+  RuleRecord,
+} from "../domain/growth.ts";
 
 export type SessionRecord = {
   id: string;
@@ -528,5 +535,251 @@ export function createRuntime(
       }),
   };
 
-  return { sessions, jobs, outbox, inbox, idempotency, alerts };
+  const ads = {
+    list: (actor: Actor, org: string, shop: string) =>
+      scoped(actor, org, shop, async (q): Promise<AdSpendRow[]> => {
+        const rows = await q(
+          "SELECT * FROM ad_spend ORDER BY report_date DESC, created_at DESC LIMIT 500",
+        );
+        return rows.map((r) => ({
+          id: r.id,
+          reportDate: r.report_date,
+          campaign: r.campaign,
+          sku: r.sku ?? "",
+          spendCents: Number(r.spend_cents),
+          gmvCents: Number(r.gmv_cents),
+          currency: String(r.currency || "USD").trim(),
+          source: r.source,
+          createdAt: new Date(r.created_at).toISOString(),
+        }));
+      }),
+    importRows: (
+      actor: Actor,
+      org: string,
+      shop: string,
+      rows: AdSpendInput[],
+      source = "manual",
+    ) =>
+      scoped(actor, org, shop, async (q, write): Promise<{ added: number; updated: number }> => {
+        if (!write) throw new Error("FORBIDDEN");
+        let added = 0;
+        let updated = 0;
+        for (const row of rows) {
+          const id = randomUUID();
+          const res = await q(
+            `INSERT INTO ad_spend (id, org, shop, report_date, campaign, sku, spend_cents, gmv_cents, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::integer, $8::integer, $9)
+             ON CONFLICT (org, shop, report_date, campaign, sku)
+             DO UPDATE SET spend_cents = EXCLUDED.spend_cents, gmv_cents = EXCLUDED.gmv_cents, source = EXCLUDED.source
+             RETURNING (id = $1) AS inserted`,
+            [
+              id,
+              org,
+              shop,
+              row.reportDate,
+              row.campaign,
+              row.sku || "",
+              String(row.spendCents),
+              String(row.gmvCents),
+              source,
+            ],
+          );
+          if (res[0]?.inserted) added++;
+          else updated++;
+        }
+        if (rows.length) {
+          await q(
+            "INSERT INTO audit(org,shop,actor,action) VALUES ($1,$2,$3,$4)",
+            [org, shop, actor.subject, `ads.import:${added}+${updated}`],
+          );
+        }
+        return { added, updated };
+      }),
+    remove: (actor: Actor, org: string, shop: string, id: string) =>
+      scoped(actor, org, shop, async (q, write): Promise<boolean> => {
+        if (!write) throw new Error("FORBIDDEN");
+        const rows = await q(
+          "DELETE FROM ad_spend WHERE id = $1 RETURNING id",
+          [id],
+        );
+        return rows.length > 0;
+      }),
+  };
+
+  const rules = {
+    list: (actor: Actor, org: string, shop: string) =>
+      scoped(actor, org, shop, async (q): Promise<RuleRecord[]> => {
+        const rows = await q(
+          "SELECT * FROM automation_rules ORDER BY created_at DESC LIMIT 100",
+        );
+        return rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          trigger: r.trigger,
+          threshold: Number(r.threshold),
+          action: r.action,
+          enabled: Boolean(r.enabled),
+          maxRunsPerDay: Number(r.max_runs_per_day),
+          version: Number(r.version),
+          lastRunAt: r.last_run_at ? new Date(r.last_run_at).toISOString() : null,
+          createdAt: new Date(r.created_at).toISOString(),
+        }));
+      }),
+    save: (actor: Actor, org: string, shop: string, input: RuleInput) =>
+      scoped(actor, org, shop, async (q, _write, role): Promise<RuleRecord> => {
+        if (!["owner", "operator"].includes(role)) throw new Error("FORBIDDEN");
+        const id = input.id ?? randomUUID();
+        const [r] = await q(
+          `INSERT INTO automation_rules (id, org, shop, name, trigger, threshold, action, enabled, max_runs_per_day)
+           VALUES ($1, $2, $3, $4, $5, $6::integer, $7, ($8::text)::boolean, $9::integer)
+           ON CONFLICT (id) DO UPDATE SET
+             name = EXCLUDED.name,
+             trigger = EXCLUDED.trigger,
+             threshold = EXCLUDED.threshold,
+             action = EXCLUDED.action,
+             enabled = EXCLUDED.enabled,
+             max_runs_per_day = EXCLUDED.max_runs_per_day,
+             version = automation_rules.version + 1
+           RETURNING *`,
+          [
+            id,
+            org,
+            shop,
+            input.name,
+            input.trigger,
+            String(input.threshold),
+            input.action,
+            String(input.enabled),
+            String(input.maxRunsPerDay),
+          ],
+        );
+        await q(
+          "INSERT INTO audit(org,shop,actor,action) VALUES ($1,$2,$3,$4)",
+          [org, shop, actor.subject, "rule.save:" + input.name],
+        );
+        return {
+          id: r.id,
+          name: r.name,
+          trigger: r.trigger,
+          threshold: Number(r.threshold),
+          action: r.action,
+          enabled: Boolean(r.enabled),
+          maxRunsPerDay: Number(r.max_runs_per_day),
+          version: Number(r.version),
+          lastRunAt: r.last_run_at ? new Date(r.last_run_at).toISOString() : null,
+          createdAt: new Date(r.created_at).toISOString(),
+        };
+      }),
+    toggle: (actor: Actor, org: string, shop: string, id: string, enabled: boolean) =>
+      scoped(actor, org, shop, async (q, _write, role): Promise<boolean> => {
+        if (!["owner", "operator"].includes(role)) throw new Error("FORBIDDEN");
+        const rows = await q(
+          "UPDATE automation_rules SET enabled = ($2::text)::boolean, version = version + 1 WHERE id = $1 RETURNING id",
+          [id, String(enabled)],
+        );
+        return rows.length > 0;
+      }),
+    markRun: (actor: Actor, org: string, shop: string, id: string) =>
+      scoped(actor, org, shop, async (q, _write, role): Promise<void> => {
+        if (!["owner", "operator"].includes(role)) throw new Error("FORBIDDEN");
+        await q(
+          "UPDATE automation_rules SET last_run_at = now() WHERE id = $1",
+          [id],
+        );
+      }),
+    remove: (actor: Actor, org: string, shop: string, id: string) =>
+      scoped(actor, org, shop, async (q, _write, role): Promise<boolean> => {
+        if (!["owner", "operator"].includes(role)) throw new Error("FORBIDDEN");
+        const rows = await q(
+          "DELETE FROM automation_rules WHERE id = $1 RETURNING id",
+          [id],
+        );
+        return rows.length > 0;
+      }),
+  };
+
+  const overview = async (
+    actor: Actor,
+    listShops: (a: Actor) => Promise<any[]>,
+    days = 28,
+  ) => {
+    const allowed = await listShops(actor);
+    const items = [];
+    for (const s of allowed) {
+      const data = await scoped(actor, s.org, s.id, async (q) => {
+        const orderRows = (
+          await q("SELECT data FROM orders ORDER BY data->>'day' DESC, id DESC")
+        ).map((x) => x.data as Order);
+        const adRows = await q(
+          "SELECT report_date, spend_cents, gmv_cents FROM ad_spend",
+        );
+        const alertRows = await q(
+          "SELECT count(*)::integer AS cnt FROM alerts WHERE resolved_at IS NULL",
+        );
+        return {
+          orders: orderRows,
+          ads: adRows,
+          openAlerts: Number(alertRows[0]?.cnt ?? 0),
+        };
+      });
+      const end = data.orders[0]?.day || new Date().toISOString().slice(0, 10);
+      const start = day(end, 1 - days);
+      const recent = data.orders.filter((o) => o.day >= start && o.day <= end);
+      const m = totals(recent);
+      const adSpend = data.ads
+        .filter((a: any) => a.report_date >= start && a.report_date <= end)
+        .reduce((acc: number, a: any) => acc + Number(a.spend_cents), 0);
+      items.push({
+        org: s.org,
+        shop: s.id,
+        name: s.name,
+        access: s.access,
+        start,
+        end,
+        gmv: m.gmv,
+        count: m.count,
+        refunds: m.refunds,
+        refundRate: m.count ? Number(((m.refunds * 100) / m.count).toFixed(2)) : 0,
+        contribution: m.contribution,
+        missing: m.missing,
+        adSpend,
+        netAfterAds: m.contribution - adSpend,
+        openAlerts: data.openAlerts,
+      });
+    }
+    const combined = items.reduce(
+      (acc, x) => ({
+        gmv: acc.gmv + x.gmv,
+        count: acc.count + x.count,
+        refunds: acc.refunds + x.refunds,
+        contribution: acc.contribution + x.contribution,
+        missing: acc.missing + x.missing,
+        adSpend: acc.adSpend + x.adSpend,
+        netAfterAds: acc.netAfterAds + x.netAfterAds,
+        openAlerts: acc.openAlerts + x.openAlerts,
+      }),
+      {
+        gmv: 0,
+        count: 0,
+        refunds: 0,
+        contribution: 0,
+        missing: 0,
+        adSpend: 0,
+        netAfterAds: 0,
+        openAlerts: 0,
+      },
+    );
+    return {
+      days,
+      combined: {
+        ...combined,
+        refundRate: combined.count
+          ? Number(((combined.refunds * 100) / combined.count).toFixed(2))
+          : 0,
+      },
+      shops: items,
+    };
+  };
+
+  return { sessions, jobs, outbox, inbox, idempotency, alerts, ads, rules, overview };
 }

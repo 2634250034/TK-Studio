@@ -1,3 +1,9 @@
+import {
+  adSpendInput,
+  allocateAdSpend,
+  ruleInputSchema,
+  simulateRule,
+} from "../../packages/domain/growth.ts";
 import { warehouseAction } from "../../packages/domain/warehouse.ts";
 import { dispatchAction } from "../../packages/domain/dispatch.ts";
 import { operation } from "../../packages/domain/operations.ts";
@@ -215,6 +221,139 @@ class Api {
   }
   @Get("shops") async shops(@Req() req: any) {
     return { mode, shops: await db.list(await actor(req)) };
+  }
+  @Get("overview") async overview(@Req() req: any) {
+    const days = Math.min(90, Math.max(7, Number(req.query?.days) || 28));
+    return checked(db.overview(await actor(req), db.list, days));
+  }
+  @Get(":org/:shop/ads") async listAds(@Req() req: any, @Param() p: any) {
+    const user = await actor(req);
+    const [orders, ads] = await Promise.all([
+      checked(db.read(user, p.org, p.shop)),
+      checked(db.ads.list(user, p.org, p.shop)),
+    ]);
+    return {
+      rows: ads,
+      allocation: allocateAdSpend(orders, ads),
+    };
+  }
+  @Post(":org/:shop/ads/import") async importAds(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const user = await actor(req);
+    const parsed = z
+      .union([
+        z.object({ rows: z.array(adSpendInput).min(1).max(500) }),
+        z.object({ csv: z.string().min(1).max(300_000) }),
+      ])
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    let rows;
+    if ("rows" in parsed.data) {
+      rows = parsed.data.rows;
+    } else {
+      try {
+        const fields = ["report_date", "campaign", "sku", "spend_cents", "gmv_cents"];
+        const raw: string[][] = parse(parsed.data.csv, {
+          bom: true,
+          skip_empty_lines: true,
+          trim: true,
+        });
+        if (raw.shift()?.join("|") !== fields.join("|") || !raw.length || raw.length > 500)
+          throw Error();
+        rows = raw.map((r) =>
+          adSpendInput.parse({
+            reportDate: r[0],
+            campaign: r[1],
+            sku: r[2] ?? "",
+            spendCents: Number(r[3]),
+            gmvCents: r[4] ? Number(r[4]) : 0,
+          }),
+        );
+      } catch {
+        throw new HttpException("INVALID_CSV", 400);
+      }
+    }
+    return checked(
+      db.ads.importRows(
+        user,
+        p.org,
+        p.shop,
+        rows,
+        "csv" in parsed.data ? "csv" : "manual",
+      ),
+    );
+  }
+  @Post(":org/:shop/ads/:id/delete") async deleteAd(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    const ok = await checked(db.ads.remove(await actor(req), p.org, p.shop, p.id));
+    return { ok };
+  }
+  @Get(":org/:shop/rules") async listRules(@Req() req: any, @Param() p: any) {
+    return checked(db.rules.list(await actor(req), p.org, p.shop));
+  }
+  @Post(":org/:shop/rules") async saveRule(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = ruleInputSchema.safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    return checked(db.rules.save(await actor(req), p.org, p.shop, parsed.data));
+  }
+  @Post(":org/:shop/rules/:id/toggle") async toggleRule(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z.object({ enabled: z.boolean() }).safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    const ok = await checked(
+      db.rules.toggle(await actor(req), p.org, p.shop, p.id, parsed.data.enabled),
+    );
+    return { ok };
+  }
+  @Post(":org/:shop/rules/:id/delete") async deleteRule(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    const ok = await checked(
+      db.rules.remove(await actor(req), p.org, p.shop, p.id),
+    );
+    return { ok };
+  }
+  @Post(":org/:shop/rules/:id/simulate") async simulateRuleEndpoint(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const user = await actor(req);
+    const execute = Boolean((body as any)?.execute);
+    const [rules, orders] = await Promise.all([
+      checked(db.rules.list(user, p.org, p.shop)),
+      checked(db.read(user, p.org, p.shop)),
+    ]);
+    const rule = rules.find((r) => r.id === p.id);
+    if (!rule) throw new HttpException("MISSING", 404);
+    const sim = simulateRule(rule, orders, 28);
+    let alert = null;
+    if (execute && sim.matched) {
+      await checked(db.rules.markRun(user, p.org, p.shop, rule.id));
+      alert = await checked(
+        db.alerts.raise(user, p.org, p.shop, {
+          severity: rule.trigger === "refund_spike" ? "critical" : "warn",
+          category: "rule:" + rule.trigger,
+          title: `规则命中 · ${rule.name}`,
+          reason: sim.summary,
+          targetRef: rule.id,
+        }),
+      );
+    }
+    return { rule, simulation: sim, alert };
   }
   @Get(":org/:shop/alerts") async alerts(@Req() req: any, @Param() p: any) {
     return checked(

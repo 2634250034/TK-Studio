@@ -1,5 +1,6 @@
 import {USWarehouse} from "./warehouse"
-import {Warehouse} from "lucide-react"
+import {Warehouse, Globe, Megaphone, BellRing} from "lucide-react"
+import { MultiShopOverview, AdsPage, AlertsAndRulesPage } from "./growth";
 import {Logistics} from "./logistics"
 import {Plane} from "lucide-react"
 import {Operations} from "./operations"
@@ -146,6 +147,9 @@ const pages = [
   "采购与结算",
   "跨境物流",
   "美国仓与 FBT",
+  "多店总览",
+  "广告分摊",
+  "待办与规则",
 ];
 const icons = [
   LayoutDashboard,
@@ -163,12 +167,15 @@ const icons = [
   ReceiptText,
   Plane,
   Warehouse,
+  Globe,
+  Megaphone,
+  BellRing,
 ];
 const groups: [string, number[]][] = [
-  ["经营分析", [0, 1, 2, 3]],
+  ["经营分析", [0, 15, 1, 2, 16, 3]],
   ["商品运营", [4, 10, 8, 9]],
   ["履约", [11, 12, 13, 14]],
-  ["店铺设置", [5, 6, 7]],
+  ["店铺设置", [17, 5, 6, 7]],
 ];
 type Mode = "light" | "dark" | "auto";
 const modes: Mode[] = ["light", "dark", "auto"];
@@ -256,6 +263,9 @@ function App() {
   const shop = data.shops[shops.findIndex((x) => x[0] === selected)];
   const visible = (i: number) =>
     i < 4 ||
+    i === 15 ||
+    i === 16 ||
+    i === 17 ||
     shop.access === "owner" ||
     (i===12&&shop.access==="finance")||
     ((i === 4 || (i >= 8&&i<12)) && shop.access === "operator");
@@ -393,7 +403,32 @@ function App() {
           </div>
         </header>
         <div className="stage glass">
-        {page===14?<USWarehouse key={selected} path={selected} api={api} go={go}/>:page===13?<Logistics key={selected} path={selected} api={api} go={go}/>:page===12?<Operations key={selected} path={selected} api={api} go={go}/>:page === 11 ? (
+        {page === 15 ? (
+          <MultiShopOverview
+            api={api}
+            selectShop={(k) => {
+              choose(k);
+              setCandidate("");
+              go(0);
+            }}
+          />
+        ) : page === 16 ? (
+          <AdsPage
+            key={selected}
+            path={selected}
+            shopName={shop.name}
+            access={shop.access}
+            api={api}
+          />
+        ) : page === 17 ? (
+          <AlertsAndRulesPage
+            key={selected}
+            path={selected}
+            shopName={shop.name}
+            access={shop.access}
+            api={api}
+          />
+        ) : page===14?<USWarehouse key={selected} path={selected} api={api} go={go}/>:page===13?<Logistics key={selected} path={selected} api={api} go={go}/>:page===12?<Operations key={selected} path={selected} api={api} go={go}/>:page === 11 ? (
           <Fulfillment key={selected} path={selected} api={api} go={go} />
         ) : page >= 8 ? (
           <CatalogPage

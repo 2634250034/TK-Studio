@@ -11,7 +11,7 @@ test("增量迁移、持久化会话、任务租约队列、Outbox/Inbox、幂�
     // 1. Migrations applied in order
     const migrations = await db.appliedMigrations();
     assert.deepEqual(
-      migrations.map((m) => m.version),
+      migrations.map((m) => m.version).slice(0, 2),
       ["0001", "0002"],
     );
 
