@@ -1,6 +1,7 @@
 import {USWarehouse} from "./warehouse"
-import {Warehouse, Globe, Megaphone, BellRing} from "lucide-react"
+import {Warehouse, Globe, Megaphone, BellRing, Bot, Workflow} from "lucide-react"
 import { MultiShopOverview, AdsPage, AlertsAndRulesPage } from "./growth";
+import { AgentWorkbenchPage, WorkflowStudioPage } from "./agent";
 import {Logistics} from "./logistics"
 import {Plane} from "lucide-react"
 import {Operations} from "./operations"
@@ -150,6 +151,8 @@ const pages = [
   "多店总览",
   "广告分摊",
   "待办与规则",
+  "Agent 工作台",
+  "工作流编排",
 ];
 const icons = [
   LayoutDashboard,
@@ -170,10 +173,12 @@ const icons = [
   Globe,
   Megaphone,
   BellRing,
+  Bot,
+  Workflow,
 ];
 const groups: [string, number[]][] = [
   ["经营分析", [0, 15, 1, 2, 16, 3]],
-  ["商品运营", [4, 10, 8, 9]],
+  ["商品运营", [18, 19, 4, 10, 8, 9]],
   ["履约", [11, 12, 13, 14]],
   ["店铺设置", [17, 5, 6, 7]],
 ];
@@ -266,6 +271,8 @@ function App() {
     i === 15 ||
     i === 16 ||
     i === 17 ||
+    i === 18 ||
+    i === 19 ||
     shop.access === "owner" ||
     (i===12&&shop.access==="finance")||
     ((i === 4 || (i >= 8&&i<12)) && shop.access === "operator");
@@ -403,7 +410,23 @@ function App() {
           </div>
         </header>
         <div className="stage glass">
-        {page === 15 ? (
+        {page === 18 ? (
+          <AgentWorkbenchPage
+            key={selected}
+            path={selected}
+            shopName={shop.name}
+            access={shop.access}
+            api={api}
+          />
+        ) : page === 19 ? (
+          <WorkflowStudioPage
+            key={selected}
+            path={selected}
+            shopName={shop.name}
+            access={shop.access}
+            api={api}
+          />
+        ) : page === 15 ? (
           <MultiShopOverview
             api={api}
             selectShop={(k) => {

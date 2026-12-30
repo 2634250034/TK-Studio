@@ -391,6 +391,172 @@ class Api {
     await checked(db.scoped(user, p.org, p.shop, async () => true));
     return db.jobs.list(p.org, p.shop, 50);
   }
+  @Get(":org/:shop/agent/threads") async agentThreads(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    return checked(db.agent.threads.list(await actor(req), p.org, p.shop));
+  }
+  @Post(":org/:shop/agent/threads") async createAgentThread(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({ title: z.string().trim().min(1).max(80) })
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    return checked(
+      db.agent.threads.create(await actor(req), p.org, p.shop, parsed.data.title),
+    );
+  }
+  @Get(":org/:shop/agent/threads/:id/messages") async agentMessages(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    return checked(
+      db.agent.threads.messages(await actor(req), p.org, p.shop, p.id),
+    );
+  }
+  @Post(":org/:shop/agent/runs") async startAgentRun(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({
+        threadId: z.string().min(1).max(64).optional(),
+        prompt: z.string().trim().min(1).max(1000),
+      })
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    return checked(
+      db.agent.runs.start(await actor(req), p.org, p.shop, parsed.data),
+    );
+  }
+  @Get(":org/:shop/agent/runs/:id") async getAgentRun(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    return handle(db.agent.runs.get(await actor(req), p.org, p.shop, p.id));
+  }
+  @Get(":org/:shop/agent/runs/:id/events") async streamAgentRunEvents(
+    @Req() req: any,
+    @Param() p: any,
+    @Res() res: any,
+  ) {
+    const user = await actor(req);
+    const lastId = Number(
+      req.headers["last-event-id"] ?? req.query?.afterSeq ?? 0,
+    );
+    const afterSeq = Number.isFinite(lastId) && lastId > 0 ? lastId : 0;
+    const data = await handle(
+      db.agent.runs.eventsAfter(user, p.org, p.shop, p.id, afterSeq),
+    );
+    const lines = data.events
+      .map(
+        (ev) =>
+          `id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`,
+      )
+      .join("");
+    res.header("Content-Type", "text/event-stream; charset=utf-8");
+    res.header("Cache-Control", "no-store");
+    return res.send(lines);
+  }
+  @Post(":org/:shop/agent/tool-calls/:callId/decision") async decideToolCall(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({
+        decision: z.enum(["approve", "reject"]),
+        argsDigest: z.string().min(10).max(128),
+      })
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    return handle(
+      db.agent.runs.decideTool(
+        await actor(req),
+        p.org,
+        p.shop,
+        p.callId,
+        parsed.data,
+      ),
+    );
+  }
+  @Post(":org/:shop/agent/runs/:id/cancel") async cancelAgentRun(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    const ok = await checked(
+      db.agent.runs.cancel(await actor(req), p.org, p.shop, p.id),
+    );
+    return { ok };
+  }
+  @Get(":org/:shop/workflows") async listWorkflows(
+    @Req() req: any,
+    @Param() p: any,
+  ) {
+    return checked(db.agent.workflows.list(await actor(req), p.org, p.shop));
+  }
+  @Post(":org/:shop/workflows") async saveWorkflow(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({
+        workflowId: z.string().min(1).max(64).optional(),
+        name: z.string().trim().min(1).max(80),
+        graph: z.unknown(),
+      })
+      .safeParse(body);
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    try {
+      return await checked(
+        db.agent.workflows.saveVersion(
+          await actor(req),
+          p.org,
+          p.shop,
+          parsed.data,
+        ),
+      );
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "";
+      if (m.startsWith("CYCLE_DETECTED") || m.startsWith("DUPLICATE_NODE") || m.startsWith("INVALID_EDGE"))
+        throw new HttpException(m, 422);
+      throw e;
+    }
+  }
+  @Post(":org/:shop/workflows/simulate") async simulateWorkflow(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const parsed = z
+      .object({
+        workflowId: z.string().min(1).max(64).optional(),
+        graph: z.unknown().optional(),
+      })
+      .safeParse(body ?? {});
+    if (!parsed.success) throw new HttpException("INVALID", 400);
+    try {
+      return await handle(
+        db.agent.workflows.simulate(
+          await actor(req),
+          p.org,
+          p.shop,
+          parsed.data,
+        ),
+      );
+    } catch (e) {
+      const m = e instanceof Error ? e.message : "";
+      if (m.startsWith("CYCLE_DETECTED") || m.startsWith("DUPLICATE_NODE") || m.startsWith("INVALID_EDGE"))
+        throw new HttpException(m, 422);
+      throw e;
+    }
+  }
   @Post(":org/:shop/sourcing") async sourcing(
     @Req() req: any,
     @Param() p: any,

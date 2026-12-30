@@ -3,6 +3,16 @@ import pg from "postgres";
 import { day, type Order } from "../domain/index.ts";
 import { runMigrations, type AppliedMigration } from "./migrate.ts";
 import { createRuntime } from "./runtime.ts";
+import { createAgentStore } from "./agent.ts";
+export type {
+  AgentMessageRecord,
+  AgentRunRecord,
+  AgentThreadRecord,
+  RunEventRecord,
+  ToolCallRecord,
+  WorkflowRecord,
+  WorkflowVersionRecord,
+} from "./agent.ts";
 export type {
   AlertRecord,
   AlertSeverity,
@@ -164,8 +174,10 @@ export async function database(
     });
   }
   const runtime = createRuntime(tx, scoped);
+  const agent = createAgentStore(scoped);
   return {
     ...runtime,
+    agent,
     appliedMigrations: () =>
       tx(async (q): Promise<AppliedMigration[]> =>
         (
