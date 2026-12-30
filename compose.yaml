@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: tk_studio
+      POSTGRES_USER: tk
+      POSTGRES_PASSWORD: tk_local
+    ports: ["127.0.0.1:54329:5432"]
+    volumes: ["tk_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "tk", "-d", "tk_studio"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+volumes:
+  tk_data:
