@@ -1,3 +1,31 @@
+import * as loads from "./loads.ts";
+import { recost } from "./costing.ts";
+import * as freight from "./freight.ts";
+import * as wh from "./warehouse.ts";
+import { units } from "../../packages/domain/listing.ts";
+import { balance } from "../../packages/domain/warehouse.ts";
+import type {
+  Lane,
+  Depot,
+  WarehouseAction,
+  WarehouseView,
+} from "../../packages/domain/warehouse.ts";
+import * as dhl from "./dhl.ts";
+import type {
+  DispatchAction,
+  DispatchBoard,
+  Journey,
+} from "../../packages/domain/dispatch.ts";
+import type { Sale } from "../../packages/domain/fulfillment.ts";
+import { settlement, purchaseRequest, labelRequest } from "./operations.ts";
+import {
+  source,
+  quote,
+  summarize,
+  type Operation,
+  type Ledger,
+  type OperationsView,
+} from "../../packages/domain/operations.ts";
 import { z } from "zod";
 import { signed } from "./providers.ts";
 import {
@@ -59,6 +87,18 @@ export function workbench(
   master?: Buffer,
   allowPublish = false,
   allowShip = false,
+  options: {
+    autoSettlement?: boolean;
+    usWrite?: boolean;
+    fbtWrite?: boolean;
+    gateway?: string;
+    direct?: boolean;
+    routes?: Record<string, string>;
+    dhl?: string;
+    buy?: boolean;
+    label?: boolean;
+    warehouse?: string;
+  } = {},
 ) {
   const box = master && vault(master);
   const pending = new Map<string, Pending>();
@@ -67,12 +107,17 @@ export function workbench(
   const namespace = live ? "live" : "demo";
   function access<T>(
     s: Scope,
-    permission: "owner" | "operate" | "read",
+    permission: "accounts" | "owner" | "operate" | "read",
     fn: (d: State, role: Role) => T,
     event?: string,
   ) {
     return db.scoped(s.actor, s.org, s.shop, async (q, _, role) => {
-      if (role !== "owner" && (permission === "owner" || role !== "operator"))
+      if (
+        role !== "owner" &&
+        (permission === "accounts"
+          ? role !== "finance"
+          : permission === "owner" || role !== "operator")
+      )
         throw Error("FORBIDDEN");
       const args = [s.org, s.shop, namespace];
       const [row] = await q(
@@ -90,6 +135,8 @@ export function workbench(
         }
       const value = fn(d, role);
       if (event) {
+        if (/^(warehouse|fulfillment|orders|shipment|operations)\./.test(event))
+          for (const b of d.books ?? []) recost(b);
         await q(
           "INSERT INTO studio_state VALUES ($1,$2,$3,$4::jsonb) ON CONFLICT(org,shop,namespace) DO UPDATE SET payload=excluded.payload",
           [...args, JSON.stringify(d)],
@@ -689,7 +736,11 @@ export function workbench(
       const b = book(d),
         stock = inventory(init(d, live).drafts, b);
       return {
-        rows: b.rows.map((x) => ({ ...x, block: block(x, stock) })),
+        rows: b.rows.map((x) => ({
+          ...x,
+          suggested: b.ledgers?.[x.id]?.tracking,
+          block: block(x, stock),
+        })),
         owner: role === "owner",
         live,
         enabled,
@@ -802,6 +853,18 @@ export function workbench(
           const o = current(d);
           o.poll = a.enabled ? { ...s.actor, grant } : undefined;
           o.next = a.enabled ? Date.now() : undefined;
+          if (!a.enabled && o.depot) {
+            for (const l of o.depot.lanes) delete l.approval;
+            o.depot.rev++;
+          }
+          if (!a.enabled)
+            for (const x of o.rows) {
+              const l = o.ledgers?.[x.id];
+              if (l?.job) {
+                delete l.job;
+                x.rev++;
+              }
+            }
           if (!a.enabled)
             for (const x of o.rows)
               if (x.parcel?.auto) {
@@ -929,6 +992,28 @@ export function workbench(
         (d) => {
           const o = current(d),
             row = check(d);
+          const ledger = o.ledgers?.[row.id];
+          const local = o.depot?.out.find((x) => x.order === row.id);
+          if (local && local.tracking !== a.tracking) throw Error("LOCKED");
+          if (
+            [
+              "queued",
+              "sending",
+              "unknown",
+              "booked",
+              "transit",
+              "exception",
+              "delivered",
+            ].includes(o.journeys?.[row.id]?.phase ?? "")
+          )
+            throw Error("LOCKED");
+          if (
+            ledger?.job ||
+            (ledger?.label && !ledger.tracking) ||
+            (ledger?.tracking && ledger.tracking !== a.tracking)
+          )
+            throw Error("LOCKED");
+
           if (
             a.auto &&
             (!enabled ||
@@ -974,13 +1059,36 @@ export function workbench(
         p.result)
     )
       throw Error("LOCKED");
-    const state = live
-      ? await external(s, "shippo", (cfg) => {
-          if (a.op === "ship" && cfg.secret.startsWith("shippo_test_"))
-            throw Error("KEY");
-          return track(cfg.secret, p);
-        })
-      : "TRANSIT";
+    const journey = b.journeys?.[x.id];
+    const native = journey?.tracking === p.tracking;
+    if (native && live && a.op === "ship") {
+      if (
+        !allowed(target) ||
+        journey.provider !== p.provider ||
+        journey.pack !== x.pack
+      )
+        throw Error("ROUTE");
+      const route = await routeData(s, target, grant, x);
+      if (
+        route.fingerprint !== journey.fingerprint ||
+        route.provider !== p.provider
+      )
+        throw Error("ROUTE");
+    }
+    const state = native
+      ? journey.phase === "transit" &&
+        (!live || Date.now() - (journey.checked ?? 0) < 3600000)
+        ? "TRANSIT"
+        : journey.phase === "delivered"
+          ? "DELIVERED"
+          : "UNKNOWN"
+      : live
+        ? await external(s, "shippo", (cfg) => {
+            if (a.op === "ship" && cfg.secret.startsWith("shippo_test_"))
+              throw Error("KEY");
+            return track(cfg.secret, p);
+          })
+        : "TRANSIT";
     if (a.op === "track" || state !== "TRANSIT")
       return access(
         s,
@@ -1071,6 +1179,293 @@ export function workbench(
       "shipment." + result,
     );
   }
+  const canBuy = !live || !!(options.buy && options.warehouse);
+  const canLabel = !live || !!options.label;
+  function operations(s: Scope) {
+    return access(s, "accounts", (d, role): OperationsView => {
+      const b = book(d),
+        drafts = init(d, live).drafts,
+        stock = inventory(drafts, b);
+      return {
+        owner: role === "owner",
+        live,
+        buy: canBuy,
+        label: canLabel,
+        target: b.target,
+        poll: !!b.poll,
+        rows: b.rows.map((row) => {
+          const ledger = b.ledgers?.[row.id] ?? {};
+          const item = source(row, drafts, b.target);
+          const reason =
+            block(row, stock) ||
+            (row.parcel
+              ? "已有运单"
+              : !item
+                ? "仅支持已关联的单 SKU 订单"
+                : "");
+          return {
+            id: row.id,
+            rev: row.rev,
+            status: row.status,
+            total: row.total,
+            ledger,
+            source: item,
+            block: reason,
+            summary: summarize(row, ledger),
+          };
+        }),
+      };
+    });
+  }
+  async function operate(s: Scope, a: Operation, scheduled = false) {
+    const permission =
+      a.op === "costs" || a.op === "extras" ? "accounts" : "owner";
+    function locate(d: State) {
+      const b = book(d),
+        row = b.rows.find((r) => r.id === a.id);
+      if (!row || row.rev !== a.rev || !b.target || b.target !== a.target)
+        throw Error("STALE");
+      const l = ((b.ledgers ??= {})[row.id] ??= {});
+      return { b, row, l, grant: grantOf(d) };
+    }
+    const { row, l, grant } = await access(s, permission, locate);
+    const save = (fn: (ledger: Ledger, d: State) => void) =>
+      access(
+        s,
+        permission,
+        (d) => {
+          const current = locate(d);
+          if (current.grant !== grant) throw Error("STALE");
+          fn(current.l, d);
+          current.row.rev++;
+        },
+        "operations." + a.op,
+      );
+    if (a.op === "extras")
+      return save((x) => {
+        if (!x.fifo) throw Error("LOCKED");
+        x.extras = a.extras;
+      });
+    if (a.op === "costs")
+      return save((x) => {
+        if (x.fifo) throw Error("LOCKED");
+        x.costs = a.costs;
+      });
+    if (a.op === "cancelJob")
+      return save((x) => {
+        delete x.job;
+      });
+    if (a.op === "settle") {
+      const net = Math.round(Number(row.total.replace("USD ", "")) * 90);
+      const result = live
+        ? settlement(
+            a.id,
+            await tik(
+              s,
+              a.target,
+              grant,
+              "/finance/202501/orders/" + a.id + "/statement_transactions",
+              {},
+            ),
+          )
+        : { net, detail: net, ids: ["SIM-" + a.id], at: Date.now() };
+      if (!live && row.parcel?.result !== "sent" && !l.fifo)
+        throw Error("LOCKED");
+      return save((x) => {
+        x.settlement = result;
+        x.checkedSettlement = Date.now();
+        delete x.settlementError;
+      });
+    }
+    function ready(d: State) {
+      const { b, row } = locate(d),
+        drafts = init(d, live).drafts;
+      const item = source(row, drafts, b.target);
+      if (
+        !item ||
+        b.depot?.out.some((x) => x.order === row.id) ||
+        (b.journeys?.[row.id] && b.journeys[row.id].phase !== "quoted") ||
+        b.page ||
+        row.parcel ||
+        block(row, inventory(drafts, b)) ||
+        b.rows.some((other) => other.id !== row.id && other.pack === row.pack)
+      )
+        throw Error("LOCKED");
+      return item;
+    }
+    function queue(d: State, kind: "buy" | "label") {
+      const poll = book(d).poll;
+      if (
+        !poll ||
+        poll.subject !== s.actor.subject ||
+        poll.issuer !== s.actor.issuer ||
+        poll.grant !== grant ||
+        (kind === "buy" ? !canBuy : !canLabel)
+      )
+        throw Error("LOCKED");
+      return { kind, ...s.actor };
+    }
+    if (a.op === "plan")
+      return save((x, d) => {
+        const item = ready(d);
+        if (
+          x.buy ||
+          x.job ||
+          quote(a.tariff).cost > 100000000 ||
+          a.tariff.grams < item.grams
+        )
+          throw Error("LOCKED");
+        x.plan = {
+          ...item,
+          spec: a.spec,
+          rate: a.rate,
+          tariff: a.tariff,
+          grant,
+        };
+        if (a.autoBuy) x.job = queue(d, "buy");
+      });
+    const plan = l.plan!;
+    if (!plan || plan.grant !== grant) throw Error("STALE");
+    if (a.op === "receive")
+      return save((x, d) => {
+        ready(d);
+        if (
+          !x.buy ||
+          ["unknown", "pending"].includes(x.buy) ||
+          x.label ||
+          x.job
+        )
+          throw Error("LOCKED");
+        x.received = true;
+        if (live && a.autoLabel && !a.rate) throw Error("RATE");
+        if (live) x.plan!.rate = a.rate ?? "";
+        if (a.autoLabel) x.job = queue(d, "label");
+      });
+    const kind = a.op;
+    if (kind !== "buy" && kind !== "label") throw Error("CONFIG");
+    if (
+      l[kind] ||
+      (kind === "buy" ? !canBuy : !canLabel || !l.received) ||
+      (!scheduled && l.job)
+    )
+      throw Error("LOCKED");
+    if (live) {
+      const fresh = readOrder(
+        (await tik(s, a.target, grant, "/order/202309/orders", { ids: a.id }))
+          .orders[0],
+      );
+      if (
+        !samePackage(row, fresh) ||
+        fresh.status !== "AWAITING_SHIPMENT" ||
+        fresh.hold ||
+        fresh.tracking ||
+        fresh.shipping !== "SELLER"
+      )
+        throw Error("STALE");
+    }
+    const service = kind === "buy" ? "sourcing" : "shippo";
+    async function submit(
+      send: () => Promise<Partial<Ledger>>,
+      version?: string,
+    ) {
+      await save((x, d) => {
+        const item = ready(d);
+        if (version && active(d, service).version !== version)
+          throw Error("STALE");
+        if (
+          scheduled &&
+          (x.job?.kind !== kind ||
+            x.job.subject !== s.actor.subject ||
+            x.job.issuer !== s.actor.issuer ||
+            !book(d).poll)
+        )
+          throw Error("STALE");
+        if (
+          item.pack !== plan.pack ||
+          item.sku !== plan.sku ||
+          item.product !== plan.product ||
+          item.qty !== plan.qty ||
+          item.purchaseQty !== plan.purchaseQty ||
+          item.offerId !== plan.offerId
+        )
+          throw Error("STALE");
+        delete x.failure;
+        x[kind] = "pending";
+        delete x.job;
+      });
+      let result: Partial<Ledger>;
+      try {
+        result = await send();
+      } catch {
+        result = { [kind]: "unknown" };
+      }
+      await access(
+        s,
+        "owner",
+        (d) => {
+          const b = d.books?.find((b) => b.target === a.target),
+            current = b?.rows.find((r) => r.id === a.id),
+            x = b?.ledgers?.[a.id];
+          if (!current || !x || x[kind] !== "pending") throw Error("STALE");
+          Object.assign(x, result);
+          current.rev++;
+        },
+        "operations." + kind + ".result",
+      );
+      if (result[kind] === "unknown") throw Error("UNCERTAIN");
+    }
+    if (!live)
+      return submit(async () =>
+        kind === "buy"
+          ? { buy: "PO-" + a.id }
+          : {
+              label: "LBL-" + a.id,
+              tracking: ("TEST-" + a.id).toUpperCase(),
+              charge: quote(plan.tariff).cost,
+            },
+      );
+    return external(s, service, async (cfg, v) => {
+      const send =
+        kind === "buy"
+          ? purchaseRequest(cfg, plan, options.warehouse!)
+          : await labelRequest(
+              cfg.secret,
+              plan,
+              row.id,
+              quote(plan.tariff).cost,
+            );
+      return submit(send, v);
+    });
+  }
+  async function processJobs(s: Scope) {
+    const view = await operations(s);
+    for (const r of view.rows.filter((x) => x.ledger.job).slice(0, 10)) {
+      const job = r.ledger.job!;
+      try {
+        await operate(
+          s,
+          { op: job.kind, id: r.id, rev: r.rev, target: view.target },
+          true,
+        );
+      } catch {
+        await access(
+          s,
+          "owner",
+          (d) => {
+            const b = book(d),
+              x = b.ledgers?.[r.id],
+              row = b.rows.find((o) => o.id === r.id);
+            if (b.target === view.target && row?.rev === r.rev && x?.job) {
+              delete x.job;
+              x.failure = "自动下单被拦截，请核对订单、授权与报价";
+              row.rev++;
+            }
+          },
+          "operations.blocked",
+        );
+      }
+    }
+  }
   async function pollOrders(now: number) {
     for (const job of await db.pendingOrders(namespace, now)) {
       const { org, shop, subject, issuer, grant, target } = job;
@@ -1098,6 +1493,55 @@ export function workbench(
         if (!due) continue;
         await fulfill(s, { op: "sync" }, grant);
         const view = await board(s);
+        if (!view.more && view.target === target) {
+          await processJobs(s);
+          await syncDepot(s);
+          if (live && options.autoSettlement) {
+            const fresh = await operations(s);
+            if (fresh.target !== target || !fresh.poll) return;
+            for (const row of fresh.rows
+              .filter(
+                (x) =>
+                  x.ledger.fifo &&
+                  ["DELIVERED", "COMPLETED"].includes(x.status) &&
+                  now - (x.ledger.checkedSettlement ?? 0) > 86400000,
+              )
+              .sort(
+                (a, b) =>
+                  (a.ledger.checkedSettlement ?? 0) -
+                  (b.ledger.checkedSettlement ?? 0),
+              )
+              .slice(0, 3)) {
+              try {
+                await operate(
+                  s,
+                  { op: "settle", id: row.id, rev: row.rev, target },
+                  true,
+                );
+              } catch {
+                await access(
+                  s,
+                  "owner",
+                  (d) => {
+                    const batch = book(d),
+                      ledger = batch.ledgers?.[row.id],
+                      r = batch.rows.find((x) => x.id === row.id);
+                    if (
+                      batch.target === target &&
+                      ledger &&
+                      r?.rev === row.rev
+                    ) {
+                      ledger.checkedSettlement = now;
+                      ledger.settlementError = true;
+                      r.rev++;
+                    }
+                  },
+                  "operations.settlement_retry",
+                );
+              }
+            }
+          }
+        }
         if (!view.more && enabled && view.target === target)
           for (const row of view.rows
             .filter(
@@ -1143,6 +1587,1362 @@ export function workbench(
       }
     }
   }
+  function allowed(target: string) {
+    return (
+      !live ||
+      !!(
+        options.direct &&
+        options.dhl &&
+        box &&
+        target &&
+        options.routes?.[target]
+      )
+    );
+  }
+  function shippingItem(
+    d: State,
+    b: Orders,
+    row: Sale,
+    stock: ReturnType<typeof inventory>,
+  ) {
+    const l = b.ledgers?.[row.id],
+      item = source(row, init(d, live).drafts, b.target);
+    const reason =
+      block(row, stock) ||
+      (!item
+        ? "仅支持已匹配的单 SKU"
+        : b.page
+          ? "请完成订单同步"
+          : row.parcel ||
+              l?.label ||
+              l?.job ||
+              b.depot?.out.some((x) => x.order === row.id)
+            ? "已有运单或任务"
+            : l?.plan && !l.received
+              ? "待采购到仓"
+              : b.rows.some((o) => o.id !== row.id && o.pack === row.pack)
+                ? "合包需人工处理"
+                : "");
+    const t = l?.plan?.tariff;
+    const size = item
+      ? {
+          qty: item.qty,
+          grams: t?.grams ?? item.grams,
+          length: t?.length ?? item.dim?.[0] ?? 20,
+          width: t?.width ?? item.dim?.[1] ?? 15,
+          height: t?.height ?? item.dim?.[2] ?? 10,
+        }
+      : undefined;
+    return { reason, box: size, sku: item?.sku ?? row.lines[0]?.sku ?? "—" };
+  }
+  function logistics(s: Scope) {
+    return access(s, "owner", (d): DispatchBoard => {
+      const b = book(d),
+        stock = inventory(init(d, live).drafts, b);
+      return {
+        live,
+        enabled: allowed(b.target),
+        target: b.target,
+        rows: b.rows.map((row) => {
+          const item = shippingItem(d, b, row, stock),
+            j = b.journeys?.[row.id];
+          const { documents, fingerprint, grant, issuer, subject, ...visible } =
+            j ?? ({} as Journey);
+          return {
+            id: row.id,
+            rev: row.rev,
+            ...item,
+            journey: j ? visible : undefined,
+            auto: !!row.parcel?.auto,
+            canRelay:
+              enabled &&
+              !!b.poll &&
+              allowed(b.target) &&
+              !row.parcel?.result &&
+              !block(row, stock),
+            sent: row.parcel?.result === "sent",
+            docs: j?.files ?? [],
+          };
+        }),
+      };
+    });
+  }
+  async function routeData(s: Scope, target: string, grant: string, row: Sale) {
+    const raw = (
+      await tik(s, target, grant, "/order/202309/orders", { ids: row.id })
+    ).orders[0];
+    const fresh = readOrder(raw);
+    if (
+      !samePackage(row, fresh) ||
+      fresh.hold ||
+      fresh.status !== "AWAITING_SHIPMENT" ||
+      fresh.shipping !== "SELLER" ||
+      fresh.tracking ||
+      !raw.warehouse_id ||
+      raw.warehouse_id !== options.routes?.[target]
+    )
+      throw Error("ROUTE");
+    const list = await tik(
+      s,
+      target,
+      grant,
+      "/logistics/202309/delivery_options/" +
+        row.option +
+        "/shipping_providers",
+      {},
+    );
+    const carrier = list.shipping_providers?.find(
+      (v: any) => /^DHL[ -]?Express$/i.test(v.name) && /^\d+$/.test(v.id),
+    );
+    if (!carrier) throw Error("ROUTE");
+    const cfg = dhl.credentials(options.dhl, target),
+      to = dhl.receiver(raw);
+    return {
+      cfg,
+      to,
+      provider: String(carrier.id),
+      fingerprint: dhl.fingerprint(cfg, to),
+    };
+  }
+  async function transport(s: Scope, a: DispatchAction) {
+    const locate = (d: State) => {
+      const b = book(d),
+        r = b.rows.find((x) => x.id === a.id);
+      if (b.target !== a.target || !r || r.rev !== a.rev) throw Error("STALE");
+      return { b, r, j: b.journeys?.[a.id], grant: grantOf(d) };
+    };
+    const { r, j, grant } = await access(s, "owner", locate);
+    const save = (fn: (d: State, b: Orders, r: Sale, j?: Journey) => void) =>
+      access(
+        s,
+        "owner",
+        (d) => {
+          const here = locate(d);
+          if (here.grant !== grant) throw Error("STALE");
+          fn(d, here.b, here.r, here.j);
+          here.r.rev++;
+          return { ok: true };
+        },
+        "logistics." + a.op,
+      );
+    if (a.op === "quote") {
+      if (!allowed(a.target)) throw Error("ROUTE");
+      const size = await access(s, "owner", (d) => {
+        const { b, r, j } = locate(d),
+          item = shippingItem(d, b, r, inventory(init(d, live).drafts, b));
+        if (item.reason || !item.box || (j && j.phase !== "quoted"))
+          throw Error("LOCKED");
+        return { ...a.dimensions, qty: item.box.qty };
+      });
+      dhl.validate(a.customs, size);
+      const route = live ? await routeData(s, a.target, grant, r) : undefined;
+      const rates = route
+        ? await dhl.rates(route.cfg, route.to, size, a.customs)
+        : [
+            {
+              code: "P",
+              name: "DHL Express · 模拟",
+              currency: "USD",
+              cents:
+                900 +
+                Math.ceil(
+                  Math.max(
+                    size.grams,
+                    (size.length * size.width * size.height) / 5,
+                  ) / 500,
+                ) *
+                  350,
+              eta: "",
+            },
+          ];
+      return save((d, b) => {
+        (b.journeys ??= {})[a.id] = {
+          box: size,
+          customs: a.customs,
+          grant,
+          pack: r.pack,
+          phase: "quoted",
+          provider: route?.provider ?? "1",
+          fingerprint: route?.fingerprint ?? "demo",
+          rates,
+          expires: Date.now() + 900000,
+          events: [],
+          notes: [],
+          lines: r.lines,
+        };
+      });
+    }
+    if (!j) throw Error("MISSING");
+    if (a.op === "print") {
+      if (!j.files?.includes(a.doc)) throw Error("MISSING");
+      if (!live) return { demo: true };
+      const files = box!.open(
+        j.documents!,
+        context(s, "dhl/" + a.target + "/" + a.id),
+      );
+      return { pdf: files[a.doc] };
+    }
+    if (a.op === "book")
+      return save((d, b, r, j) => {
+        if (
+          !j ||
+          !allowed(b.target) ||
+          j.phase !== "quoted" ||
+          j.expires <= Date.now() ||
+          j.grant !== grant ||
+          shippingItem(d, b, r, inventory(init(d, live).drafts, b)).reason
+        )
+          throw Error("LOCKED");
+        const selected = j.rates.find((v) => v.code === a.code);
+        if (!selected) throw Error("RATE");
+        Object.assign(j, {
+          selected,
+          phase: "queued",
+          subject: s.actor.subject,
+          issuer: s.actor.issuer,
+          next: Date.now() + 5000,
+          issue: undefined,
+        });
+      });
+    if (a.op === "cancel")
+      return save((d, b, r, j) => {
+        if (j?.phase !== "queued") throw Error("LOCKED");
+        j.phase = "quoted";
+        delete j.next;
+      });
+    if (a.op === "relay")
+      return save((d, b, r, j) => {
+        const p = r.parcel;
+        if (!p || p.result || !j?.tracking || p.tracking !== j.tracking)
+          throw Error("LOCKED");
+        if (
+          a.auto &&
+          (!enabled ||
+            !allowed(b.target) ||
+            b.poll?.subject !== s.actor.subject ||
+            b.poll.issuer !== s.actor.issuer ||
+            p.actor !== s.actor.subject ||
+            p.issuer !== s.actor.issuer ||
+            p.grant !== grant ||
+            block(r, inventory(init(d, live).drafts, b)))
+        )
+          throw Error("LOCKED");
+        p.auto = a.auto;
+      });
+    if (a.op === "note")
+      return save((d, b, r, j) => {
+        j!.notes = [{ time: Date.now(), note: a.note }, ...j!.notes].slice(
+          0,
+          20,
+        );
+      });
+    if (
+      !j.tracking ||
+      j.phase === "delivered" ||
+      (live && a.op === "simulateDelay")
+    )
+      throw Error("LOCKED");
+    const now = Date.now();
+    const code =
+      a.op === "simulateDelay" ? "OH" : j.phase === "transit" ? "OK" : "PU";
+    const events = live
+      ? await dhl.trace(dhl.credentials(options.dhl, a.target), j.tracking)
+      : [
+          {
+            code,
+            description: {
+              OH: "清关延迟 · 请补充资料",
+              PU: "已揽收，运输中",
+              OK: "买家已签收",
+            }[code],
+            at: new Date(now).toISOString(),
+          },
+          ...j.events,
+        ];
+    return save((d, b, r, j) => {
+      dhl.applyTrace(j!, events, now);
+      if (!live) delete j!.next;
+      if (r.parcel?.tracking === j!.tracking && r.parcel) {
+        r.parcel.state =
+          j!.phase === "delivered"
+            ? "DELIVERED"
+            : j!.phase === "transit"
+              ? "TRANSIT"
+              : "UNKNOWN";
+        if (j!.phase === "delivered") {
+          r.parcel.auto = false;
+          if (!live) r.status = "DELIVERED";
+        }
+      }
+    });
+  }
+  async function runJourney(s: Scope, target: string, id: string, now: number) {
+    function locate(d: State) {
+      const b = book(d),
+        r = b.rows.find((o) => o.id === id),
+        j = b.journeys?.[id];
+      if (
+        !j ||
+        !r ||
+        target !== b.target ||
+        j.subject !== s.actor.subject ||
+        j.issuer !== s.actor.issuer ||
+        !j.next ||
+        j.next > now
+      )
+        throw Error("STALE");
+      return { b, r, j };
+    }
+    const { r, j } = await access(s, "owner", locate);
+    if (j.phase === "sending")
+      return access(
+        s,
+        "owner",
+        (d) => {
+          const { j, r } = locate(d);
+          if (j.phase === "sending") {
+            j.phase = "unknown";
+            delete j.next;
+            j.issue = "结果未知，请核对 DHL 记录";
+            r.rev++;
+          }
+        },
+        "logistics.unknown",
+      );
+    if (j.phase !== "queued") {
+      try {
+        await transport(s, { op: "track", target, id, rev: r.rev });
+      } catch {
+        await access(
+          s,
+          "owner",
+          (d) => {
+            const { j, r } = locate(d);
+            j.issue = "轨迹查询失败，稍后重查";
+            j.next = now + 1800000;
+            r.rev++;
+          },
+          "logistics.retry",
+        );
+      }
+      return;
+    }
+    let body: object | undefined,
+      cfg: ReturnType<typeof dhl.credentials> | undefined;
+    try {
+      if (!allowed(target) || j.expires <= now || !j.selected)
+        throw Error("RATE");
+      dhl.validate(j.customs, j.box);
+      if (live) {
+        const route = await routeData(s, target, j.grant, r);
+        cfg = route.cfg;
+        if (
+          j.provider !== route.provider ||
+          route.fingerprint !== j.fingerprint
+        )
+          throw Error("ROUTE");
+        const rates = await dhl.rates(cfg, route.to, j.box, j.customs);
+        if (
+          !rates.some(
+            (x) =>
+              x.code === j.selected!.code &&
+              x.currency === j.selected!.currency &&
+              x.cents === j.selected!.cents,
+          )
+        )
+          throw Error("RATE");
+        body = dhl.shipment(cfg, route.to, id, j);
+      }
+      await access(
+        s,
+        "owner",
+        (d) => {
+          const { j, b, r: row } = locate(d);
+          if (
+            row.rev !== r.rev ||
+            j.phase !== "queued" ||
+            j.grant !== grantOf(d) ||
+            j.pack !== row.pack ||
+            !samePackage({ ...row, lines: j.lines }, row) ||
+            shippingItem(d, b, row, inventory(init(d, live).drafts, b)).reason
+          )
+            throw Error("STALE");
+          j.phase = "sending";
+          j.next = now + 120000;
+          row.rev++;
+        },
+        "logistics.claim",
+      );
+    } catch {
+      return access(
+        s,
+        "owner",
+        (d) => {
+          const { j, r } = locate(d);
+          if (j.phase === "queued") {
+            j.phase = "quoted";
+            j.issue = "报价、订单或授权变化，请重新报价";
+            j.expires = 0;
+            delete j.next;
+            r.rev++;
+          }
+        },
+        "logistics.blocked",
+      );
+    }
+    let result: Awaited<ReturnType<typeof dhl.bookDhl>> | undefined;
+    try {
+      result = live
+        ? await dhl.bookDhl(cfg!, body!)
+        : {
+            tracking: "SIM-" + id.toUpperCase(),
+            pickup: "PU-" + id,
+            docs: { label: "demo", invoice: "demo" },
+          };
+    } catch {}
+    return access(
+      s,
+      "owner",
+      (d) => {
+        const b = d.books?.find((b) => b.target === target),
+          row = b?.rows.find((x) => x.id === id),
+          j = b?.journeys?.[id];
+        if (!b || !row || !j || j.phase !== "sending") throw Error("STALE");
+        delete j.next;
+        row.rev++;
+        if (!result) {
+          j.phase = "unknown";
+          j.issue = "提交结果未知，请核对 DHL 后台，禁止重发";
+          return;
+        }
+        j.tracking = result.tracking;
+        j.pickup = result.pickup;
+        j.phase = "booked";
+        j.files = Object.keys(result.docs);
+        if (!j.pickup) j.issue = "已申请揽收，待核实确认号";
+        if (live) {
+          j.documents = box!.seal(
+            result.docs,
+            context(s, "dhl/" + target + "/" + id),
+          );
+          j.next = now + 1800000;
+        }
+        const ledger = ((b.ledgers ??= {})[id] ??= {});
+        ledger.label = "DHL-" + result.tracking;
+        ledger.tracking = result.tracking;
+        row.parcel = {
+          tracking: result.tracking,
+          provider: j.provider,
+          carrier: "dhl_express",
+          state: "PRE_TRANSIT",
+          grant: j.grant,
+          actor: s.actor.subject,
+          issuer: s.actor.issuer,
+          auto: false,
+        };
+      },
+      "logistics.result",
+    );
+  }
+  const canWriteWarehouse = !live || !!options.usWrite;
+  function warehouse(s: Scope) {
+    return access(s, "owner", (d): WarehouseView => {
+      const b = book(d),
+        depot = b.depot ?? wh.empty();
+      const skus = init(d, live)
+        .drafts.filter((x) => x.status === "listed" && x.target === b.target)
+        .flatMap((x) => units(x).map((u) => u.sku));
+      return {
+        ...depot,
+        live,
+        target: b.target,
+        skus,
+        buy: canBuy,
+        write: canWriteWarehouse,
+        fbtWrite: !live || !!options.fbtWrite,
+        gateway: !live || !!options.gateway,
+        poll: !!b.poll,
+        orders: b.rows.map((r) => ({
+          id: r.id,
+          rev: r.rev,
+          sku: r.lines[0]?.sku ?? "",
+          qty: r.lines.length,
+          warehouse: r.warehouse,
+          fbt: r.fbt ?? false,
+          status: r.status,
+          tracking: r.tracking,
+          blocked: !!localBlock(b, r),
+        })),
+      };
+    });
+  }
+  function localBlock(b: Orders, r: Sale) {
+    return (
+      b.page ||
+      r.fbt ||
+      r.hold ||
+      r.shipping !== "SELLER" ||
+      r.status !== "AWAITING_SHIPMENT" ||
+      !r.pack ||
+      !r.option ||
+      r.tracking ||
+      r.parcel ||
+      b.ledgers?.[r.id]?.plan ||
+      b.ledgers?.[r.id]?.label ||
+      b.journeys?.[r.id] ||
+      b.depot?.out.some((x) => x.order === r.id) ||
+      b.rows.some((o) => o.id !== r.id && o.pack === r.pack)
+    );
+  }
+  async function storehouse(s: Scope, a: WarehouseAction, automated = false) {
+    function locate(d: State) {
+      const b = book(d),
+        dep = (b.depot ??= wh.empty());
+      if (!a.target || b.target !== a.target || dep.rev !== a.rev)
+        throw Error("STALE");
+      return { b, dep, grant: grantOf(d) };
+    }
+    const snap = await access(s, "owner", locate);
+    const { grant } = snap;
+    function change(fn: (dep: Depot, b: Orders, d: State) => void) {
+      return access(
+        s,
+        "owner",
+        (d) => {
+          const { dep, b } = locate(d);
+          if (grantOf(d) !== grant) throw Error("STALE");
+          fn(dep, b, d);
+          dep.rev++;
+          return { ok: true };
+        },
+        "warehouse." + a.op,
+      );
+    }
+    if (a.op === "load") {
+      const task = a.task;
+      const gid = "id" in task ? task.id : "";
+      const marker = "拆仓 " + task.action + " 待核实";
+      let claimed = false;
+      try {
+        const result = await loads.execute(
+          snap.dep,
+          task,
+          async (path, body, mock, write, query) => {
+            if (!live) return mock;
+            if (write && !options.fbtWrite) throw Error("LOCKED");
+            const send = () =>
+              tik(
+                s,
+                a.target,
+                grant,
+                path,
+                query ?? {},
+                body,
+                write
+                  ? (d) => {
+                      const { dep } = locate(d);
+                      const g = dep.loads?.find((x) => x.id === gid);
+                      if (!g || g.pending) throw Error("LOCKED");
+                      g.pending = marker;
+                      dep.rev++;
+                      claimed = true;
+                    }
+                  : undefined,
+              );
+            let response = await send();
+            if (path.endsWith("/label_print")) {
+              for (
+                let n = 0;
+                n < 3 && response.task_status === "PROCESSING";
+                n++
+              ) {
+                await new Promise((resolve) => setTimeout(resolve, 4000));
+                response = await send();
+              }
+            }
+            return response;
+          },
+        );
+        if (claimed)
+          await finish((dep) => {
+            const g = dep.loads?.find((x) => x.id === gid);
+            if (g?.pending !== marker) throw Error("STALE");
+            Object.assign(
+              g,
+              snap.dep.loads!.find((x) => x.id === gid),
+            );
+            delete g.pending;
+          });
+        else await change((dep) => Object.assign(dep, snap.dep));
+        return { ok: true, ...result };
+      } catch (err) {
+        if (!claimed) throw err;
+        if (err instanceof Error && /^REJECTED -?\d+$/.test(err.message)) {
+          await finish((dep) => {
+            const g = dep.loads?.find((x) => x.id === gid);
+            if (g?.pending === marker) delete g.pending;
+          });
+          throw err;
+        }
+        throw Error("UNCERTAIN");
+      }
+    }
+    if (a.op === "bind")
+      return change((dep, b, d) => {
+        const draft = init(d, live).drafts.find(
+          (x) =>
+            x.status === "listed" &&
+            x.target === b.target &&
+            units(x).some((u) => u.sku === a.sku),
+        );
+        if (
+          !draft?.remote ||
+          (a.kind === "ShipBob" &&
+            (!a.channel ||
+              !a.product ||
+              ![a.product, a.center, a.goods].every((x) =>
+                Number.isSafeInteger(Number(x)),
+              )))
+        )
+          throw Error("CONFIG");
+        if (
+          dep.lanes.some(
+            (l) =>
+              l.kind === a.kind &&
+              l.center === a.center &&
+              (l.sku === a.sku || l.goods === a.goods),
+          )
+        )
+          throw Error("DUPLICATE");
+        const lane: Lane = {
+          id: randomUUID(),
+          sku: a.sku,
+          kind: a.kind,
+          center: a.center,
+          warehouse: a.warehouse,
+          goods: a.goods,
+          product: a.product,
+          channel: a.channel,
+          rule: a.rule,
+          moq: draft.offer.moq,
+          offer: draft.offer.offerId,
+          remote: draft.remote,
+          available: 0,
+          reserved: 0,
+          batches: [],
+          checked: live ? undefined : Date.now(),
+        };
+        dep.lanes.push(lane);
+        wh.restock(lane);
+      });
+    function lane(dep: Depot) {
+      const l = dep.lanes.find((l) => l.id === ("lane" in a ? a.lane : ""));
+      if (!l) throw Error("MISSING");
+      return l;
+    }
+    const l = lane(snap.dep);
+    if (a.op === "unbind")
+      return change((dep) => {
+        if (
+          dep.loads?.some(
+            (g) =>
+              g.kind === l.kind &&
+              g.children.some((c) => c.center === l.center) &&
+              g.sources.some((s) => s.goods === l.goods),
+          ) ||
+          l.approval ||
+          l.batches.some((x) => x.po || x.pending || x.actual) ||
+          dep.out.some((o) => o.lane === l.id)
+        )
+          throw Error("LOCKED");
+        dep.lanes = dep.lanes.filter((x) => x.id !== l.id);
+      });
+    async function bob(path: string, body?: object) {
+      return external(s, "shipbob", async (cfg, v) => {
+        const data = await wh.shipbob(cfg.secret, l, path, body);
+        await access(s, "owner", (d) => {
+          if (active(d, "shipbob").version !== v || targetOf(d) !== a.target)
+            throw Error("STALE");
+        });
+        return data;
+      });
+    }
+    async function verifyProduct() {
+      const product = await bob("product/" + l.product);
+      const variant = product.variants?.[0];
+      if (
+        String(product.id) !== l.product ||
+        product.variants?.length !== 1 ||
+        variant?.sku !== l.sku ||
+        String(variant?.inventory?.inventory_id) !== l.goods
+      )
+        throw Error("STOCK");
+    }
+    async function stock() {
+      if (!live) return { available: l.available, reserved: l.reserved };
+      const data =
+        l.kind === "FBT"
+          ? await tik(
+              s,
+              a.target,
+              grant,
+              "/fbt/202408/inventory/search",
+              { page_size: "100" },
+              { goods_ids: [l.goods], fbt_warehouse_ids: [l.center] },
+            )
+          : await bob(
+              "inventory-level/locations?InventoryIds=" +
+                l.goods +
+                "&LocationId=" +
+                l.center,
+            );
+      return wh.stock(l, data);
+    }
+    if (a.op === "authorize" || a.op === "disable")
+      return change((dep, b, d) => {
+        const x = lane(dep);
+        if (a.op === "disable") {
+          delete x.approval;
+          return;
+        }
+        if (
+          !canBuy ||
+          !x.rule.auto ||
+          !b.poll ||
+          b.poll.subject !== s.actor.subject ||
+          b.poll.issuer !== s.actor.issuer ||
+          a.limit < x.moq
+        )
+          throw Error("LOCKED");
+        x.approval = {
+          spec: a.spec,
+          remaining: a.limit,
+          subject: s.actor.subject,
+          issuer: s.actor.issuer,
+          version: live ? active(d, "sourcing").version : "demo",
+          grant,
+          expires: Date.now() + 7 * 86400000,
+        };
+      });
+    if (a.op === "rule" || a.op === "plan")
+      return change((dep) => {
+        const x = lane(dep);
+        if (a.op === "rule") {
+          delete x.approval;
+          x.rule = a.rule;
+          wh.restock(x);
+        } else wh.makeLot(x, a.qty);
+      });
+    if (a.op === "sync") {
+      if (live && l.kind === "ShipBob") await verifyProduct();
+      const receipts: {
+        id: string;
+        good: number;
+        bad: number;
+        received?: number;
+      }[] = [];
+      if (live)
+        for (const batch of l.batches.filter(
+          (x) => x.inbound && !x.closed && !x.pending && !x.cancelled,
+        )) {
+          const data =
+            l.kind === "FBT"
+              ? await tik(s, a.target, grant, "/fbt/202602/inbound_orders", {
+                  order_ids: batch.inbound!,
+                  include_carton_details: "true",
+                })
+              : await bob("receiving/" + batch.inbound);
+          if (l.kind === "ShipBob" && data.status !== "Completed") continue;
+          receipts.push({
+            id: batch.id,
+            received: wh.receiptDate(l, batch, data),
+            ...wh.inboundCounts(l, batch, data),
+          });
+        }
+      const values = await stock();
+      return change((dep) => {
+        const x = lane(dep);
+        if (
+          dep.out.some(
+            (o) =>
+              o.lane === l.id &&
+              (!o.remote || (live && !o.tracking && Date.now() - o.at < 60000)),
+          )
+        )
+          throw Error("UNCERTAIN");
+        for (const item of receipts) {
+          wh.receive(
+            x,
+            x.batches.find((v) => v.id === item.id)!,
+            item.good,
+            item.bad,
+            l.kind === "ShipBob" || !!item.received,
+            false,
+            item.received,
+          );
+        }
+        Object.assign(x, values, { checked: Date.now(), error: undefined });
+        wh.restock(x);
+      });
+    }
+    // Reserve before network writes. A lost response keeps the reservation for reconciliation.
+    async function finish(fn: (dep: Depot, b: Orders) => void) {
+      return access(
+        s,
+        "owner",
+        (d) => {
+          const b = d.books?.find((b) => b.target === a.target);
+          if (!b?.depot) throw Error("MISSING");
+          fn(b.depot, b);
+          b.depot.rev++;
+          return { ok: true };
+        },
+        "warehouse." + a.op + ".result",
+      );
+    }
+    if (a.op === "ship" || a.op === "refresh") {
+      const order = snap.b.rows.find((r) => r.id === a.order);
+      if (!order || order.rev !== a.orderRev || (live && l.kind !== "ShipBob"))
+        throw Error("STALE");
+      const shipment = (dep: Depot) =>
+        dep.out.find((o) => o.lane === l.id && o.order === order.id);
+      if (a.op === "refresh") {
+        const o = shipment(snap.dep);
+        if (!o?.remote) throw Error("LOCKED");
+        const result = live
+          ? await bob("order/" + o.remote)
+          : {
+              reference_id: "TK-" + a.target + "-" + order.id,
+              status: "Completed",
+              shipments: [
+                {
+                  tracking: {
+                    carrier: "usps",
+                    tracking_number: "US-" + order.id.toUpperCase(),
+                  },
+                },
+              ],
+            };
+        if (
+          result.reference_id !== "TK-" + a.target + "-" + order.id ||
+          result.shipments?.length > 1
+        )
+          throw Error("STOCK");
+        const trace = result.shipments?.[0]?.tracking;
+        return change((dep, b) => {
+          const x = shipment(dep)!;
+          if (!live && !x.tracking) lane(dep).reserved -= x.qty;
+          x.status = z.string().parse(result.status);
+          if (trace?.tracking_number) {
+            x.tracking = z
+              .string()
+              .min(1)
+              .parse(trace.tracking_number)
+              .toUpperCase();
+            x.carrier = z.string().min(1).parse(trace.carrier);
+            const row = b.rows.find((r) => r.id === order.id)!;
+            if (!live && l.kind === "FBT") {
+              row.fbt = true;
+              row.hold = true;
+              row.tracking = x.tracking;
+              row.status = "DELIVERED";
+              row.shippedAt = Math.floor(Date.now() / 1000);
+            } else {
+              const ledger = ((b.ledgers ??= {})[order.id] ??= {});
+              ledger.tracking = x.tracking;
+            }
+            row.rev++;
+          }
+        });
+      }
+      const qty = order.lines.length;
+      if (
+        !canWriteWarehouse ||
+        !qty ||
+        localBlock(snap.b, order) ||
+        order.lines.some((x) => x.product !== l.remote || x.sku !== l.sku) ||
+        l.available < qty ||
+        l.error ||
+        !l.checked ||
+        Date.now() - l.checked > 900000
+      )
+        throw Error("STOCK");
+      let body: object | undefined;
+      if (live) {
+        const raw = (
+          await tik(s, a.target, grant, "/order/202309/orders", {
+            ids: order.id,
+          })
+        ).orders[0];
+        const fresh = readOrder(raw);
+        if (
+          !samePackage(order, fresh) ||
+          localBlock(snap.b, fresh) ||
+          raw.warehouse_id !== l.warehouse
+        )
+          throw Error("ROUTE");
+        await verifyProduct();
+        if ((await stock()).available < qty) throw Error("STOCK");
+        body = wh.localOrder(l, raw, a.target);
+      }
+      await change((dep, b) => {
+        const row = b.rows.find((r) => r.id === order.id)!;
+        if (row.rev !== order.rev || localBlock(b, row)) throw Error("STALE");
+        const x = lane(dep);
+        x.available -= qty;
+        x.reserved += qty;
+        dep.out.unshift({
+          lane: l.id,
+          order: order.id,
+          qty,
+          status: "提交中",
+          at: Date.now(),
+        });
+        row.rev++;
+      });
+      let remote: string | undefined;
+      try {
+        remote = live
+          ? wh.remoteId(await bob("order", body))
+          : "US-" + order.id;
+      } catch {}
+      await finish((dep) => {
+        const x = shipment(dep)!;
+        x.remote = remote;
+        x.status = remote ? "已提交" : "结果待核实";
+        if (remote) wh.restock(lane(dep));
+      });
+      if (!remote) throw Error("UNCERTAIN");
+      return { ok: true };
+    }
+    if (!("batch" in a)) throw Error("INVALID");
+    const batchId = a.batch;
+    function lot(dep: Depot) {
+      const x = lane(dep).batches.find((b) => b.id === batchId);
+      if (!x || x.cancelled || x.closed) throw Error("LOCKED");
+      return x;
+    }
+    const grouped = lane(snap.dep).batches.find((b) => b.id === batchId);
+    if (
+      grouped?.group &&
+      (!grouped.parent || !["receive", "trace", "check"].includes(a.op))
+    )
+      throw Error("LOCKED");
+    if (grouped?.bill && a.op === "freight" && a.task.action === "bill")
+      throw Error("LOCKED");
+    if (a.op === "freight") {
+      const find = (dep: Depot) => {
+        const v = lane(dep).batches.find((x) => x.id === batchId);
+        if (!v) throw Error("MISSING");
+        return v;
+      };
+      const marker = "头程 " + a.task.action + " 待核实";
+      let claimed = false;
+      const claim = (d: State) => {
+        const { dep } = locate(d);
+        if (grantOf(d) !== grant) throw Error("STALE");
+        find(dep).pending = marker;
+        dep.rev++;
+        claimed = true;
+      };
+      try {
+        const result = await freight.execute(
+          l,
+          find(snap.dep),
+          a.task,
+          async (path, body, mock, write) => {
+            if (!live) return mock;
+            if (path.startsWith("/fbt/")) {
+              if (write && !options.fbtWrite) throw Error("LOCKED");
+              const send = () =>
+                tik(
+                  s,
+                  a.target,
+                  grant,
+                  path,
+                  {},
+                  body,
+                  write ? claim : undefined,
+                );
+              let response = await send();
+              if (path.endsWith("/label_print")) {
+                for (
+                  let attempt = 0;
+                  attempt < 3 && response.task_status === "PROCESSING";
+                  attempt++
+                ) {
+                  await new Promise((resolve) => setTimeout(resolve, 4000));
+                  response = await send();
+                }
+              }
+              return response;
+            }
+            const url = options.gateway;
+            if (!url || !url.startsWith("https://")) throw Error("CONFIG");
+            return external(s, "fourpx", async (cfg, v) => {
+              await access(
+                s,
+                "owner",
+                (d) => {
+                  if (active(d, "fourpx").version !== v) throw Error("STALE");
+                  if (write) claim(d);
+                },
+                write ? "warehouse.freight." + path : undefined,
+              );
+              return freight.gateway(
+                url,
+                cfg.secret,
+                body,
+                batchId + "-" + path + (write ? "" : "-" + a.rev),
+              );
+            });
+          },
+        );
+        const save = (dep: Depot) => {
+          const x = find(dep);
+          if (claimed && x.pending !== marker) throw Error("STALE");
+          if (a.task.action === "status") delete x.issue;
+          x.freight = result.value;
+          delete x.pending;
+        };
+        if (claimed) await finish(save);
+        else await change(save);
+        return { ok: true, download: result.download };
+      } catch (err) {
+        if (!claimed) throw err;
+        if (err instanceof Error && /^REJECTED -?\d+$/.test(err.message)) {
+          await finish((dep) => {
+            const x = find(dep);
+            if (x.pending === marker) delete x.pending;
+          });
+          throw err;
+        }
+        throw Error("UNCERTAIN");
+      }
+    }
+    const batch = lot(snap.dep);
+    if (batch.pending) throw Error("UNCERTAIN");
+    if (a.op === "cancel")
+      return change((dep) => {
+        const x = lot(dep);
+        if (x.po || x.actual) throw Error("LOCKED");
+        x.cancelled = true;
+      });
+    if (a.op === "buy") {
+      if (batch.po || !canBuy) throw Error("LOCKED");
+      const spec = a.spec;
+      async function buy(send: () => Promise<{ buy: string }>) {
+        await change((dep, b, d) => {
+          if (automated) {
+            const x = lane(dep),
+              approval = x.approval;
+            if (
+              !approval ||
+              !b.poll ||
+              b.poll.subject !== s.actor.subject ||
+              approval.grant !== grant ||
+              approval.subject !== s.actor.subject ||
+              approval.issuer !== s.actor.issuer ||
+              approval.expires <= Date.now() ||
+              approval.remaining < batch.qty ||
+              approval.spec !== spec ||
+              !batch.planned ||
+              !x.checked ||
+              Date.now() - x.checked > 900000 ||
+              x.error ||
+              (live && approval.version !== active(d, "sourcing").version)
+            )
+              throw Error("LOCKED");
+            approval.remaining -= batch.qty;
+            if (approval.remaining < x.moq) delete x.approval;
+          }
+          lot(dep).pending = "采购提交中";
+        });
+        let po: string | undefined;
+        try {
+          po = (await send()).buy;
+        } catch {}
+        await finish((dep) => {
+          const x = lot(dep);
+          x.po = po;
+          x.pending = po ? undefined : "采购待核实";
+        });
+        if (!po) throw Error("UNCERTAIN");
+        return { ok: true };
+      }
+      if (!live)
+        return buy(async () => ({ buy: "PO-" + batch.id.slice(0, 8) }));
+      return external(s, "sourcing", (cfg) =>
+        buy(
+          purchaseRequest(
+            cfg,
+            { offerId: l.offer, spec: a.spec, purchaseQty: batch.qty },
+            options.warehouse!,
+          ),
+        ),
+      );
+    }
+    if (a.op === "collect")
+      return change((dep) => {
+        const x = lot(dep);
+        if (x.actual || (x.po && x.po !== a.po) || a.actual > x.qty)
+          throw Error("STOCK");
+        if (
+          dep.lanes.some((v) =>
+            v.batches.some(
+              (y) => y.id !== x.id && (y.carton === a.carton || y.po === a.po),
+            ),
+          )
+        )
+          throw Error("DUPLICATE");
+        Object.assign(x, {
+          po: a.po,
+          domestic: a.domestic,
+          actual: a.actual,
+          carton: a.carton,
+        });
+      });
+    if (!batch.actual) throw Error("LOCKED");
+    if (a.op === "depart") {
+      const freightForm = batch.freight;
+      if (
+        freightForm &&
+        (a.mode !== freightForm.form.mode ||
+          a.eta !== freightForm.form.eta ||
+          !freightForm.booking ||
+          (freightForm.plan &&
+            (!freightForm.shipped || a.inbound !== freightForm.inbound)))
+      )
+        throw Error("LOCKED");
+      if (
+        batch.tracking ||
+        (a.create && a.inbound) ||
+        (a.create && (l.kind !== "ShipBob" || !canWriteWarehouse)) ||
+        (live && !a.create && !a.inbound)
+      )
+        throw Error("LOCKED");
+      if (
+        snap.dep.lanes.some((v) =>
+          v.batches.some(
+            (y) =>
+              y.tracking === a.tracking ||
+              (v.kind === l.kind &&
+                a.inbound &&
+                y.inbound === a.inbound &&
+                v.goods === l.goods),
+          ),
+        )
+      )
+        throw Error("DUPLICATE");
+      if (live && a.create) await verifyProduct();
+      const payload = a.create
+        ? wh.wro(l, batch, a.tracking, a.eta)
+        : undefined;
+      await change((dep) =>
+        Object.assign(lot(dep), {
+          mode: a.mode,
+          carrier: a.carrier,
+          tracking: a.tracking,
+          eta: a.eta,
+          pending: "预报提交中",
+        }),
+      );
+      let inbound = a.inbound;
+      try {
+        if (a.create && live)
+          inbound = wh.remoteId(await bob("receiving", payload));
+        else if (!live && !inbound) inbound = "SIM-" + batch.id.slice(0, 8);
+      } catch {
+        inbound = undefined;
+      }
+      await finish((dep) => {
+        const x = lot(dep);
+        x.inbound = inbound;
+        x.pending = inbound ? undefined : "预报待核实";
+      });
+      if (!inbound) throw Error("UNCERTAIN");
+      return { ok: true };
+    }
+    if (!batch.inbound || !batch.tracking) throw Error("LOCKED");
+    if (a.op === "trace") {
+      const state = live
+        ? await external(s, "shippo", (cfg) =>
+            track(cfg.secret, {
+              carrier: z
+                .string()
+                .regex(/^[a-z0-9_]+$/)
+                .parse(batch.carrier),
+              tracking: z
+                .string()
+                .regex(/^[A-Za-z0-9-]+$/)
+                .parse(batch.tracking),
+            }),
+          )
+        : batch.trace
+          ? "DELIVERED"
+          : "TRANSIT";
+      return change((dep) => {
+        lot(dep).trace = state;
+      });
+    }
+    if (a.op === "receive") {
+      if (live) throw Error("LOCKED");
+      return change((dep) =>
+        wh.receive(lane(dep), lot(dep), a.good, a.bad, a.close, true),
+      );
+    }
+    if (!live || snap.dep.out.some((o) => o.lane === l.id && !o.remote))
+      throw Error("LOCKED");
+    const data =
+      l.kind === "FBT"
+        ? await tik(s, a.target, grant, "/fbt/202602/inbound_orders", {
+            order_ids: batch.inbound,
+            include_carton_details: "true",
+          })
+        : await bob("receiving/" + batch.inbound);
+    const { good, bad } = wh.inboundCounts(l, batch, data);
+    const values = await stock();
+    return change((dep) => {
+      const x = lane(dep);
+      const received = wh.receiptDate(l, batch, data);
+      wh.receive(
+        x,
+        lot(dep),
+        good,
+        bad,
+        l.kind === "ShipBob" || !!received,
+        false,
+        received,
+      );
+      Object.assign(x, values, { checked: Date.now(), error: undefined });
+      wh.restock(x);
+    });
+  }
+  async function syncDepot(s: Scope) {
+    const view = await warehouse(s);
+    for (const lane of view.lanes
+      .slice()
+      .sort((a, b) => (a.checked ?? 0) - (b.checked ?? 0))
+      .slice(0, 5)) {
+      try {
+        const current = await warehouse(s);
+        if (current.target !== view.target || !current.poll) return;
+        if (live && options.gateway) {
+          const next = lane.batches
+            .filter(
+              (x) =>
+                x.freight?.gatewayBooking &&
+                !x.pending &&
+                !x.closed &&
+                (!x.freight.release ||
+                  (x.freight.request && !x.freight.appointment)),
+            )
+            .sort(
+              (a, b) =>
+                (a.freight?.lastCheck ?? 0) - (b.freight?.lastCheck ?? 0),
+            )[0];
+          if (next) {
+            try {
+              await storehouse(s, {
+                op: "freight",
+                target: view.target,
+                rev: current.rev,
+                lane: lane.id,
+                batch: next.id,
+                task: { action: "status" },
+              });
+            } catch {
+              await access(
+                s,
+                "owner",
+                (d) => {
+                  const currentBook = book(d);
+                  if (currentBook.target !== view.target) return;
+                  const row = currentBook.depot?.lanes
+                    .find((x) => x.id === lane.id)
+                    ?.batches.find((x) => x.id === next.id);
+                  if (
+                    row?.freight &&
+                    !row.pending &&
+                    currentBook.depot?.rev === current.rev
+                  ) {
+                    row.issue = "头程回执同步失败，请核对网关和订舱号";
+                    row.freight.lastCheck = Date.now();
+                    currentBook.depot.rev++;
+                  }
+                },
+                "warehouse.freight.error",
+              );
+            }
+          }
+        }
+        if (live)
+          for (const out of current.out
+            .filter((o) => o.lane === lane.id && o.remote && !o.tracking)
+            .slice(0, 3)) {
+            const fresh = await warehouse(s);
+            const order = fresh.orders.find((o) => o.id === out.order);
+            if (order)
+              await storehouse(s, {
+                op: "refresh",
+                target: view.target,
+                lane: lane.id,
+                order: order.id,
+                orderRev: order.rev,
+                rev: fresh.rev,
+              });
+          }
+        await storehouse(s, {
+          op: "sync",
+          target: view.target,
+          lane: lane.id,
+          rev: (await warehouse(s)).rev,
+        });
+        const refreshed = await warehouse(s);
+        const updated = refreshed.lanes.find((v) => v.id === lane.id);
+        const batch = updated?.batches.find(
+          (x) => x.planned && !x.po && !x.pending && !x.cancelled && !x.closed,
+        );
+        const approval = updated?.approval;
+        if (
+          updated &&
+          batch &&
+          approval &&
+          approval.expires > Date.now() &&
+          approval.remaining >= batch.qty &&
+          !updated.batches.some((x) => x.pending) &&
+          balance(updated).projected - batch.qty <= updated.rule.minimum
+        ) {
+          await storehouse(
+            s,
+            {
+              op: "buy",
+              spec: approval.spec,
+              target: view.target,
+              lane: lane.id,
+              batch: batch.id,
+              rev: refreshed.rev,
+            },
+            true,
+          );
+        }
+      } catch {
+        await access(
+          s,
+          "owner",
+          (d) => {
+            const dep = book(d).depot,
+              x = dep?.lanes.find((v) => v.id === lane.id);
+            if (x && dep) {
+              x.error = "仓库任务失败，请核对映射和授权";
+              dep.rev++;
+            }
+          },
+          "warehouse.error",
+        );
+      }
+    }
+  }
   async function tick(now = Date.now()) {
     if (busy) return;
     busy = true;
@@ -1161,11 +2961,30 @@ export function workbench(
         }
       }
       await pollOrders(now);
+      for (const job of await db.pendingJourneys(namespace, now)) {
+        const { subject, issuer, org, shop, target, id } = job;
+        try {
+          await runJourney(
+            { actor: { subject, issuer }, org, shop, session: "" },
+            target,
+            id,
+            now,
+          );
+        } catch {
+          console.warn("物流任务未执行，检查授权或任务状态");
+        }
+      }
     } finally {
       busy = false;
     }
   }
   return {
+    warehouse,
+    storehouse,
+    logistics,
+    transport,
+    operations,
+    operate,
     board,
     fulfill,
     picture,

@@ -45,6 +45,10 @@ export type Parcel = {
   issuer: string;
 };
 export type Sale = {
+  shippedAt?: number;
+  partialCancel?: boolean;
+  warehouse?: string;
+  fbt?: boolean;
   id: string;
   status: string;
   updated: number;
@@ -52,13 +56,16 @@ export type Sale = {
   hold: boolean;
   option: string;
   pack: string;
-  lines: { sku: string; product: string }[];
+  lines: { sku: string; product: string; cancelled?: boolean }[];
   total: string;
   rev: number;
   parcel?: Parcel;
   tracking: string;
 };
 export type Orders = {
+  depot?: import("./warehouse.ts").Depot;
+  journeys?: Record<string, import("./dispatch.ts").Journey>;
+  ledgers?: Record<string, import("./operations.ts").Ledger>;
   target: string;
   rows: Sale[];
   cursor?: number;
@@ -68,7 +75,7 @@ export type Orders = {
   error?: string;
 };
 export type Board = {
-  rows: (Sale & { block: string })[];
+  rows: (Sale & { suggested?: string; block: string })[];
   owner: boolean;
   live: boolean;
   enabled: boolean;

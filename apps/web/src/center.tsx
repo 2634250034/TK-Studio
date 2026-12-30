@@ -308,8 +308,10 @@ function Keys({ s, busy, run, error }: Panel) {
             <p className="sub">
               {
                 {
-                  shippo: "承运商轨迹查询 · 不购买面单",
-                  sourcing: "跨境关键词检索 · 需应用权限及有效 Access Token",
+                  fourpx:"自建合同网关 Bearer 令牌 · 不要填递四方 App Secret",
+                  shipbob:"个人访问令牌 · 分仓库存、收货预报与美国出库",
+                  shippo: "承运商轨迹查询 · 面单购买需单独开启",
+                  sourcing: "跨境关键词检索及采购 · 需交易权限与有效令牌",
                   fastmoss: "搜索美区商品和近七天预估销量",
                   bailian: "北京地域 · 选品分析、英文文案与 AI 修图",
                   tiktok: "卖家授权、店铺身份核验及令牌刷新",

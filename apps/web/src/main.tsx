@@ -1,3 +1,9 @@
+import {USWarehouse} from "./warehouse"
+import {Warehouse} from "lucide-react"
+import {Logistics} from "./logistics"
+import {Plane} from "lucide-react"
+import {Operations} from "./operations"
+import {ReceiptText} from "lucide-react"
 import { Fulfillment } from "./fulfillment";
 import { Truck } from "lucide-react";
 import { useState, useEffect, useMemo } from "react";
@@ -32,6 +38,7 @@ import {
   Sun,
   Calculator,
   LogOut,
+  House,
 } from "lucide-react";
 import {
   Area,
@@ -79,12 +86,17 @@ async function api<T>(path: string, payload?: object): Promise<T> {
   }
   if (
     !r.ok &&
-    /\/(summary|candidates|action|catalog|sourcing|photo|fulfillment)$/.test(
+    /\/(summary|candidates|action|catalog|sourcing|photo|fulfillment|operations|logistics|warehouse)$/.test(
       path,
     )
   ) {
     const code = await r.text();
     const errors: Record<string, string> = {
+      WINDOW:"没有覆盖预计到仓日的直送时间窗，请修改到仓日期或在 FBT 后台处理",
+      PLACEMENT:"没有匹配仓库映射、箱规和配送方式的分仓方案，请核对平台返回的仓号及箱号",
+      STOCK:"可售库存、起订量、仓库或累计收货数异常，请同步核对",
+      ROUTE:"当前店铺、仓库或承运商未核实直发资格",CUSTOMS:"请核对重量及北京时间，预约时间须在 1 小时至 7 天内",ADDRESS:"收件地址缺失或已脱敏，请在平台核实",
+      RATE:"Shippo 报价币种、订单标识或预算不符",UNCERTAIN:"外部结果未知，请先到服务商后台核对",
       CARRIER: "承运商名称与 Shippo 代码无法匹配，请核对或在卖家后台处理",
       BAD_OFFER: "报价表格式有误，检查表头、重复规格和数值范围",
       DUPLICATE: "候选、规格、货号或运单重复，请核对",
@@ -131,6 +143,9 @@ const pages = [
   "铺货任务",
   "1688 货源",
   "订单履约",
+  "采购与结算",
+  "跨境物流",
+  "美国仓与 FBT",
 ];
 const icons = [
   LayoutDashboard,
@@ -145,41 +160,121 @@ const icons = [
   CalendarClock,
   Factory,
   Truck,
+  ReceiptText,
+  Plane,
+  Warehouse,
 ];
+const groups: [string, number[]][] = [
+  ["经营分析", [0, 1, 2, 3]],
+  ["商品运营", [4, 10, 8, 9]],
+  ["履约", [11, 12, 13, 14]],
+  ["店铺设置", [5, 6, 7]],
+];
+type Mode = "light" | "dark" | "auto";
+const modes: Mode[] = ["light", "dark", "auto"];
+/** Resolves the preference to a concrete theme and follows OS changes live. */
+function useTheme() {
+  const [mode, setMode] = useState<Mode>(() =>
+    modes.includes(localStorage.theme) ? localStorage.theme : "auto",
+  );
+  useEffect(() => {
+    const mq = matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const dark = mode === "dark" || (mode === "auto" && mq.matches);
+      const root = document.documentElement;
+      root.dataset.theme = dark ? "dark" : "light";
+      root.dataset.mode = mode;
+      root.style.colorScheme = dark ? "dark" : "light";
+      document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", dark ? "#0b0e17" : "#eef1f9");
+    };
+    apply();
+    localStorage.theme = mode;
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [mode]);
+  return [mode, setMode] as const;
+}
+/** Page navigation backed by the browser history so back/forward work everywhere. */
+function useNav(initial: number) {
+  const [at, set] = useState<{ page: number; idx: number }>(() => {
+    const s = history.state;
+    if (s && typeof s.page === "number" && typeof s.idx === "number")
+      return { page: s.page, idx: s.idx };
+    history.replaceState({ page: initial, idx: 0 }, "");
+    return { page: initial, idx: 0 };
+  });
+  const [max, setMax] = useState(() =>
+    Math.max(at.idx, Number(sessionStorage.navMax) || 0),
+  );
+  useEffect(() => {
+    const pop = (e: PopStateEvent) => {
+      if (e.state && typeof e.state.page === "number")
+        set({ page: e.state.page, idx: e.state.idx ?? 0 });
+    };
+    addEventListener("popstate", pop);
+    return () => removeEventListener("popstate", pop);
+  }, []);
+  const go = (page: number) => {
+    if (page === at.page) return;
+    const idx = at.idx + 1;
+    history.pushState({ page, idx }, "");
+    sessionStorage.navMax = idx;
+    setMax(idx);
+    set({ page, idx });
+    scrollTo({ top: 0 });
+  };
+  return {
+    page: at.page,
+    go,
+    back: at.idx > 0 ? () => history.back() : undefined,
+    forward: at.idx < max ? () => history.forward() : undefined,
+  };
+}
 function App() {
   const [candidate, setCandidate] = useState("");
   const [key, choose] = useState(afterAuth.get("shop") ?? "");
-  const [theme, change] = useState(localStorage.theme || "auto");
-  const [current, go] = useState(afterAuth.has("linked") ? 5 : 0);
+  const [theme, change] = useTheme();
+  const nav = useNav(afterAuth.has("linked") ? 5 : 0);
+  const { page: current, go } = nav;
   const { data, error } = useQuery({
     queryKey: ["shops"],
     queryFn: () => api<{ mode: string; shops: Shop[] }>("shops"),
   });
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.theme = theme;
-  }, [theme]);
   if (!data)
-    return <p className="m-10">{error?.message || "正在读取工作空间…"}</p>;
+    return (
+      <div className="splash">
+        <span className="spinner" />
+        {error?.message || "正在读取工作空间…"}
+      </div>
+    );
   const shops = data.shops.map((s) => [s.org + "/" + s.id, s.name]);
-  if (!shops.length) return <p className="m-10">当前账号尚未分配店铺。</p>;
+  if (!shops.length)
+    return <div className="splash">当前账号尚未分配店铺。</div>;
   const selected = shops.some((s) => s[0] === key) ? key : shops[0][0];
   const shop = data.shops[shops.findIndex((x) => x[0] === selected)];
   const visible = (i: number) =>
     i < 4 ||
     shop.access === "owner" ||
-    ((i === 4 || i >= 8) && shop.access === "operator");
+    (i===12&&shop.access==="finance")||
+    ((i === 4 || (i >= 8&&i<12)) && shop.access === "operator");
   const page = visible(current) ? current : 0;
+  const group = groups.find((g) => g[1].includes(page))!;
+  const groupHome = group[1].find(visible) ?? 0;
   return (
     <div className="shell">
-      <aside>
+      <aside className="glass">
         <div className="brand">
           <b>
-            <svg width="21" height="21" viewBox="0 0 24 24">
+            <svg width="19" height="19" viewBox="0 0 24 24">
               <path fill="white" d="M2 4h20l-3 5H5zm7 7h6v10H9z" />
             </svg>
-          </b>{" "}
-          TK Studio
+          </b>
+          <span>
+            TK Studio
+            <small>跨境经营工作台</small>
+          </span>
         </div>
         <Picker
           label="选择店铺"
@@ -192,70 +287,113 @@ function App() {
           icon={<Store size={16} />}
         />
         <nav>
-          {[0, 1, 2, 3, 4, 10, 8, 9, 11, 5, 6, 7].map((i) => {
-            const p = pages[i];
-            if (!visible(i)) return null;
-            const Icon = icons[i];
+          {groups.map(([label, ids]) => {
+            const shown = ids.filter(visible);
+            if (!shown.length) return null;
             return (
-              <button
-                key={p}
-                aria-current={page === i ? "page" : undefined}
-                onClick={() => go(i)}
-              >
-                <Icon size={17} />
-                {p}
-              </button>
+              <div className="group" key={label}>
+                <small>{label}</small>
+                {shown.map((i) => {
+                  const Icon = icons[i];
+                  return (
+                    <button
+                      key={i}
+                      aria-current={page === i ? "page" : undefined}
+                      onClick={() => go(i)}
+                    >
+                      <Icon size={17} />
+                      {pages[i]}
+                    </button>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>
-        <div className="mt-auto hidden md:block">
-          <small>外观</small>
-          <div className="themes">
-            {[Sun, Moon, Monitor].map((I, i) => (
-              <button
-                key={i}
-                title={["浅色", "深色", "跟随系统"][i]}
-                aria-pressed={theme === ["light", "dark", "auto"][i]}
-                onClick={() => change(["light", "dark", "auto"][i])}
-              >
-                <I size={16} />
-              </button>
-            ))}
+        <div className="identity">
+          <span className="avatar">{shop.name.slice(0, 1)}</span>
+          <div className="min-w-0">
+            <b>{shop.name}</b>
+            <small>{roles[shop.access]}</small>
           </div>
+          {data.mode === "oidc" && (
+            <button
+              className="icon"
+              aria-label="退出"
+              title="退出"
+              onClick={async () => {
+                await api("logout", {});
+                location.reload();
+              }}
+            >
+              <LogOut size={15} />
+            </button>
+          )}
         </div>
       </aside>
-      <div className="min-w-0">
-        <header className="between">
-          <div className="flex gap-3">
-            <span className="hidden sm:inline">工作台　 /</span>
-            {pages[page]}
+      <div className="column">
+        <header className="topbar">
+          <div className="capsule arrows">
+            <button
+              aria-label="后退"
+              title="后退"
+              disabled={!nav.back}
+              onClick={nav.back}
+            >
+              <ChevronLeft size={17} />
+            </button>
+            <button
+              aria-label="前进"
+              title="前进"
+              disabled={!nav.forward}
+              onClick={nav.forward}
+            >
+              <ChevronRight size={17} />
+            </button>
           </div>
-          <div className="flex items-center gap-3">
-            <span>{roles[shop.access]}</span>
-            <span className="badge">
+          <ol className="capsule crumbs" aria-label="当前位置">
+            <li>
+              <button
+                aria-label="工作台首页"
+                disabled={page === 0}
+                onClick={() => go(0)}
+              >
+                <House size={14} />
+                <span className="hidden sm:inline">工作台</span>
+              </button>
+            </li>
+            <li className="crumb-group">
+              <button
+                disabled={page === groupHome}
+                onClick={() => go(groupHome)}
+              >
+                {group[0]}
+              </button>
+            </li>
+            <li aria-current="page">{pages[page]}</li>
+          </ol>
+          <div className="ml-auto flex items-center gap-2">
+            <span className="capsule badge demo">
+              <i className="dot" />
               {data.mode === "demo" ? "演示工作区" : "文件数据"}
             </span>
-            <button
-              className="md:hidden"
-              aria-label="切换主题"
-              onClick={() => change(theme === "dark" ? "light" : "dark")}
-            >
-              <Moon size={16} />
-            </button>
-            {data.mode === "oidc" && (
-              <button
-                aria-label="退出"
-                onClick={async () => {
-                  await api("logout", {});
-                  location.reload();
-                }}
-              >
-                <LogOut size={15} />
-              </button>
-            )}
+            <div className="capsule themes" role="group" aria-label="外观">
+              {[Sun, Moon, Monitor].map((I, i) => (
+                <button
+                  key={i}
+                  title={["浅色", "深色", "跟随系统"][i]}
+                  aria-label={["浅色", "深色", "跟随系统"][i]}
+                  aria-pressed={theme === modes[i]}
+                  onClick={() => change(modes[i])}
+                >
+                  <I size={15} />
+                </button>
+              ))}
+            </div>
           </div>
         </header>
-        {page === 11 ? (
+        <div className="stage glass">
+        {page===14?<USWarehouse key={selected} path={selected} api={api} go={go}/>:page===13?<Logistics key={selected} path={selected} api={api} go={go}/>:page===12?<Operations key={selected} path={selected} api={api} go={go}/>:page === 11 ? (
           <Fulfillment key={selected} path={selected} api={api} go={go} />
         ) : page >= 8 ? (
           <CatalogPage
@@ -291,6 +429,7 @@ function App() {
             go={go}
           />
         )}
+        </div>
       </div>
     </div>
   );
@@ -601,9 +740,11 @@ function Trends({
                 <Tooltip
                   formatter={(v) => usd(Number(v))}
                   contentStyle={{
-                    background: "var(--bg)",
-                    border: "1px solid var(--line)",
-                    borderRadius: 10,
+                    background: "var(--menu)",
+                    border: "1px solid var(--edge)",
+                    borderRadius: 14,
+                    backdropFilter: "blur(18px)",
+                    boxShadow: "var(--shadow)",
                   }}
                 />
                 <Area

@@ -10,6 +10,8 @@ export const labels = {
   fastmoss: "FastMoss",
   bailian: "阿里云百炼",
   tiktok: "TikTok Shop",
+  fourpx: "4PX 头程合同网关",
+  shipbob: "ShipBob 美国仓",
   shippo: "Shippo 物流追踪",
   sourcing: "1688 跨境寻源",
 };
@@ -17,6 +19,8 @@ export const services = z.enum([
   "fastmoss",
   "bailian",
   "tiktok",
+  "fourpx",
+  "shipbob",
   "shippo",
   "sourcing",
 ]);

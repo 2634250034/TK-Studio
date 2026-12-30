@@ -400,7 +400,7 @@ export function Fulfillment({
                         <input
                           required
                           name="tracking"
-                          defaultValue={b.live ? "" : "TEST-" + x.id}
+                          defaultValue={x.suggested??(b.live ? "" : "TEST-" + x.id)}
                         />
                       </label>
                       <label>

@@ -157,6 +157,13 @@ export async function database(
   }
   return {
     scoped,
+    pendingJourneys: (namespace: string, now: number) =>
+      tx((q) =>
+        q(
+          `SELECT s.org,s.shop,b->>'target' AS target,j.key AS id,j.value->>'subject' AS subject,j.value->>'issuer' AS issuer FROM studio_state s CROSS JOIN LATERAL jsonb_array_elements(s.payload->'books') b CROSS JOIN LATERAL jsonb_each(b->'journeys') j WHERE namespace=$1 AND (j.value->>'next')::bigint <= $2::bigint AND b->>'target'=CASE WHEN namespace='demo' THEN 'demo' ELSE s.payload->'binding'->>'id' END ORDER BY (j.value->>'next')::bigint LIMIT 20`,
+          [namespace, String(now)],
+        ),
+      ),
     pendingOrders: (namespace: string, now: number) =>
       tx((q) =>
         q(

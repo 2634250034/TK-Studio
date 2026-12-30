@@ -70,22 +70,70 @@ test("多规格审核、模拟上架、自动回传、重复同步与店铺隔�
     await w.fulfill(s, { op: "sync" });
     const view = async () => w.board(s);
     assert.equal((await view()).inventory.length, 2);
-    const { id, rev } = (await view()).rows[0];
+    const { id } = (await view()).rows[0];
     await w.fulfill(s, { op: "poll", enabled: true });
+    const accounting = async () => (await w.operations(s)).rows[0];
+    const version = async () => ({
+      id,
+      target: "demo",
+      rev: (await accounting()).rev,
+    });
+    const plan = {
+      op: "plan" as const,
+      ...(await version()),
+      spec: "red",
+      rate: "",
+      autoBuy: true,
+      tariff: {
+        grams: 5000,
+        length: 20,
+        width: 10,
+        height: 10,
+        divisor: 6000,
+        step: 500,
+        first: 100,
+        extra: 100,
+        surcharge: 0,
+      },
+    };
+    await w.operate(s, plan);
+    await assert.rejects(w.operate(s, plan), /STALE/);
+    await w.tick(now + 66000);
+    assert.equal((await accounting()).ledger.buy, "PO-" + id);
+    assert.equal((await accounting()).ledger.plan?.purchaseQty, o.moq);
+    await w.operate(s, {
+      op: "receive",
+      autoLabel: true,
+      ...(await version()),
+    });
+    await w.tick(now + 400000);
+    assert.equal((await accounting()).ledger.charge, 1000);
+    const { rev } = await version();
+
     await w.fulfill(s, {
       op: "register",
       id,
       rev,
       provider: "1",
       carrier: "demo",
-      tracking: "TEST1234",
+      tracking: (await accounting()).ledger.tracking!,
       auto: true,
     });
-    await workbench(db, false).tick(now + 70000);
+    await workbench(db, false).tick(now + 750000);
     assert.equal((await view()).rows[0].parcel?.result, "sent");
     await w.fulfill(s, { op: "sync" });
     assert.equal((await view()).rows[0].status, "IN_TRANSIT");
     assert.equal((await view()).inventory[0].used, 1);
+    await w.operate(s, { op: "settle", ...(await version()) });
+    assert.equal((await accounting()).summary.profit, null);
+    await w.operate(s, {
+      op: "costs",
+      ...(await version()),
+      costs: { purchase: 1000, shipment: 2500, other: 250 },
+    });
+    assert.equal((await accounting()).summary.profit, -600);
+    assert.ok((await accounting()).summary.alerts.includes("订单亏损"));
+
     assert.equal((await w.board({ ...s, shop: "west" })).rows.length, 0);
     await assert.rejects(
       w.board({ ...s, actor: { ...demo, subject: "viewer" } }),

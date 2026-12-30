@@ -15,6 +15,10 @@ export function readOrder(raw: any): Sale {
   const pack = packs.length === 1 ? packs[0].id : "";
   return {
     id: digits.parse(raw.id),
+    warehouse: str(raw.warehouse_id),
+    shippedAt: z.int().positive().safeParse(raw.rts_time).data,
+    partialCancel: lines.some((l) => !!l.cancel_reason),
+    fbt: raw.fulfillment_type === "FULFILLMENT_BY_TIKTOK",
     updated: z.int().positive().parse(raw.update_time),
     rev: 1,
     status: z.string().min(1).parse(raw.status),
@@ -33,6 +37,7 @@ export function readOrder(raw: any): Sale {
     option: digits.safeParse(raw.delivery_option_id).data ?? "",
     pack,
     lines: lines.map((l) => ({
+      ...(l.cancel_reason ? { cancelled: true } : {}),
       product: str(l.product_id),
       sku: str(l.seller_sku),
     })),
@@ -69,7 +74,9 @@ export function samePackage(a: Sale, b: Sale) {
     a.lines.length === b.lines.length &&
     a.lines.every(
       (line, i) =>
-        line.product === b.lines[i].product && line.sku === b.lines[i].sku,
+        line.product === b.lines[i].product &&
+        line.sku === b.lines[i].sku &&
+        line.cancelled === b.lines[i].cancelled,
     )
   );
 }
@@ -82,6 +89,10 @@ export function merge(o: Orders, incoming: Sale[]) {
       if (
         samePackage(old, x) &&
         old.status === x.status &&
+        old.warehouse === x.warehouse &&
+        old.shippedAt === x.shippedAt &&
+        old.partialCancel === x.partialCancel &&
+        old.fbt === x.fbt &&
         old.tracking === x.tracking &&
         old.hold === x.hold &&
         old.shipping === x.shipping &&
@@ -109,7 +120,10 @@ export function merge(o: Orders, incoming: Sale[]) {
   }
   o.rows = [...map.values()].sort((a, b) => b.updated - a.updated);
 }
-export async function track(secret: string, p: Parcel) {
+export async function track(
+  secret: string,
+  p: Pick<Parcel, "tracking" | "carrier">,
+) {
   const r = await fetch(
     "https://api.goshippo.com/tracks/" + p.carrier + "/" + p.tracking,
     {

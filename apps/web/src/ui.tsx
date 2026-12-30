@@ -27,7 +27,7 @@ export function Picker({
           <Select.Viewport>
             {items.map(([key, name]) => (
               <Select.Item
-                className="flex items-center justify-between gap-3 rounded-md px-3 py-2 outline-none data-[highlighted]:bg-[var(--soft)]"
+                className="flex items-center justify-between gap-3 rounded-md px-3 py-2 outline-none data-[highlighted]:bg-[var(--hover)]"
                 key={key}
                 value={key}
               >
@@ -60,7 +60,7 @@ export function Sheet({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-slate-950/25 backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-slate-950/30 backdrop-blur-[6px]" />
         <Dialog.Content aria-describedby={undefined} className="sheet">
           <div className="between mb-7">
             <Dialog.Title>{title}</Dialog.Title>

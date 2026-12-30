@@ -1,3 +1,6 @@
+import { warehouseAction } from "../../packages/domain/warehouse.ts";
+import { dispatchAction } from "../../packages/domain/dispatch.ts";
+import { operation } from "../../packages/domain/operations.ts";
 import { freight, photo } from "../../packages/domain/fulfillment.ts";
 import { command } from "../../packages/domain/listing.ts";
 import "reflect-metadata";
@@ -54,6 +57,20 @@ const studio = workbench(
     : undefined,
   env.TK_ENABLE_LIVE_PUBLISH === "true",
   env.TK_ENABLE_LIVE_SHIP === "true",
+  {
+    fbtWrite: env.TK_ENABLE_FBT_INBOUND === "true",
+    gateway: env.TK_4PX_GATEWAY,
+    autoSettlement:env.TK_AUTO_SETTLEMENT==="true",
+    usWrite: env.TK_ENABLE_US_WAREHOUSE === "true",
+    direct: env.TK_ENABLE_DIRECT === "true",
+    routes: z
+      .record(z.string(), z.string())
+      .parse(JSON.parse(env.TK_DIRECT_ROUTES || "{}")),
+    dhl: env.TK_DHL_ACCOUNTS,
+    buy: env.TK_ENABLE_PURCHASE === "true",
+    label: env.TK_ENABLE_LABEL === "true",
+    warehouse: env.TK_1688_WAREHOUSE,
+  },
 );
 function scope(req: any, p: any) {
   return { actor: actor(req), session: key(req), org: p.org, shop: p.shop };
@@ -67,7 +84,14 @@ async function handle<T>(promise: Promise<T>) {
     if (
       [
         "BUSY",
+        "WINDOW","PLACEMENT",
         "CARRIER",
+        "STOCK",
+        "ROUTE",
+        "CUSTOMS",
+        "ADDRESS",
+        "RATE",
+        "UNCERTAIN",
         "KEY",
         "LIMIT",
         "STALE",
@@ -175,6 +199,43 @@ class Api {
       .safeParse(body);
     if (!x.success) throw new HttpException("INVALID", 400);
     return handle(studio.sourcing(scope(req, p), x.data.keyword));
+  }
+  @Get(":org/:shop/warehouse") warehouse(@Req() req: any, @Param() p: any) {
+    return handle(studio.warehouse(scope(req, p)));
+  }
+  @Post(":org/:shop/warehouse") storehouse(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const x = warehouseAction.safeParse(body);
+    if (!x.success) throw new HttpException("INVALID", 400);
+    return handle(studio.storehouse(scope(req, p), x.data));
+  }
+  @Get(":org/:shop/logistics") logistics(@Req() req: any, @Param() p: any) {
+    return handle(studio.logistics(scope(req, p)));
+  }
+  @Post(":org/:shop/logistics") transport(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const x = dispatchAction.safeParse(body);
+    if (!x.success) throw new HttpException("INVALID", 400);
+    return handle(studio.transport(scope(req, p), x.data));
+  }
+  @Get(":org/:shop/operations") operations(@Req() req: any, @Param() p: any) {
+    return handle(studio.operations(scope(req, p)));
+  }
+  @Post(":org/:shop/operations") async operate(
+    @Req() req: any,
+    @Param() p: any,
+    @Body() body: unknown,
+  ) {
+    const x = operation.safeParse(body);
+    if (!x.success) throw new HttpException("INVALID", 400);
+    await handle(studio.operate(scope(req, p), x.data));
+    return { ok: true };
   }
   @Get(":org/:shop/fulfillment") fulfillmentView(
     @Req() req: any,
